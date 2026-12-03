@@ -28,7 +28,7 @@ mkdir -p "$temp/classes" "$temp/dex" "$(dirname "$out")"
 "$tools/aapt2" link -I "$platform" --manifest "$project/android/AndroidManifest.xml" \
   --version-code "$version_code" --version-name "$version" -R "$temp/res.zip" -o "$temp/raw.apk"
 java -m jdk.compiler/com.sun.tools.javac.Main -source 11 -target 11 -Xlint:-options -encoding UTF-8 -classpath "$platform" -d "$temp/classes" \
-  "$project/android/src/games/duoarcade/ArcadeActivity.java"
+  "$project"/android/src/games/duoarcade/*.java
 java -m jdk.jartool/sun.tools.jar.Main --create --file "$temp/classes.jar" -C "$temp/classes" .
 "$tools/d8" --release --min-api 26 --lib "$platform" --output "$temp/dex" "$temp/classes.jar"
 java -m jdk.jartool/sun.tools.jar.Main uf "$temp/raw.apk" -C "$temp/dex" classes.dex

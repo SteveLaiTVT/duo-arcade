@@ -2,66 +2,86 @@ package games.duoarcade;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.InputType;
-import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceError;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
+import android.widget.Toast;
+import org.json.JSONObject;
+import java.io.InputStream;
 
-public final class ArcadeActivity extends Activity {
-    private static final int DARK = Color.rgb(15, 21, 33);
-    private static final int PANEL = Color.rgb(29, 38, 53);
-    private static final int LIME = Color.rgb(207, 247, 148);
-    private static final int MUTED = Color.rgb(193, 206, 220);
+public final class ArcadeActivity extends Activity implements GameView.HostCallback {
+    private static final int REQ_PICK_PHOTO = 1001;
     private static final String PREF_SERVER = "server";
+    private static final String PREF_PASS = "password";
 
-    private SharedPreferences preferences;
+    private SharedPreferences prefs;
     private FrameLayout root;
-    private WebView web;
-    private View connection;
-    private Uri home;
-    private String attemptedAddress = "";
+    private Haptics haptics;
+    private SoundEngine sound;
+    private NetworkClient network;
+
+    private LobbyView lobbyView;
+    private GameView activeGame;
 
     @Override
-    public void onCreate(Bundle restored) {
-        super.onCreate(restored);
-        preferences = getSharedPreferences("arcade", Context.MODE_PRIVATE);
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences("arcade", Context.MODE_PRIVATE);
+        haptics = new Haptics(this);
+        sound = new SoundEngine();
+        network = new NetworkClient();
+
         root = new FrameLayout(this);
-        root.setBackgroundColor(DARK);
+        root.setBackgroundColor(Color.rgb(12, 17, 30));
         setContentView(root);
         immerse();
-        attemptedAddress = preferences.getString(PREF_SERVER, "");
-        Uri address = serverUri(attemptedAddress);
-        if (address == null) showConnection("");
-        else openServer(address);
+
+        showLobby();
     }
 
     @Override
-    public void onWindowFocusChanged(boolean focused) {
-        super.onWindowFocusChanged(focused);
-        if (focused) immerse();
+    protected void onResume() {
+        super.onResume();
+        immerse();
+        if (activeGame != null) activeGame.startLoop();
+    }
+
+    @Override
+    protected void onPause() {
+        if (activeGame != null) activeGame.stopLoop();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (activeGame != null) activeGame.onDestroy();
+        if (network != null) network.leave();
+        if (sound != null) sound.release();
+        super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) immerse();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (activeGame != null) {
+            onExitGame();
+        } else {
+            super.onBackPressed();
+        }
     }
 
     private void immerse() {
@@ -72,211 +92,153 @@ public final class ArcadeActivity extends Activity {
                 controller.hide(WindowInsets.Type.systemBars());
             }
         } else {
-            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            );
         }
     }
 
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private GradientDrawable rounded(int color, int radius) {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(color);
-        background.setCornerRadius(dp(radius));
-        return background;
-    }
-
-    private TextView text(String value, int size, int color) {
-        TextView label = new TextView(this);
-        label.setText(value);
-        label.setTextSize(size);
-        label.setTextColor(color);
-        return label;
-    }
-
-    private void showConnection(String problem) {
-        if (connection != null) root.removeView(connection);
-        if (web != null) {
-            web.evaluateJavascript("window.dispatchEvent(new Event('blur'))", null);
-            web.setVisibility(View.GONE);
+    private void showLobby() {
+        if (activeGame != null) {
+            activeGame.onDestroy();
+            root.removeView(activeGame);
+            activeGame = null;
         }
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        FrameLayout page = new FrameLayout(this);
-        page.setPadding(dp(18), dp(12), dp(18), dp(12));
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(22), dp(14), dp(22), dp(13));
-        form.setBackground(rounded(PANEL, 15));
-        int width = Math.min(dp(550), getResources().getDisplayMetrics().widthPixels - dp(36));
-        page.addView(form, new FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        scroll.addView(page, new ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
-        TextView title = text("双人街机厅", 26, Color.WHITE);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        form.addView(title);
-        TextView guide = text("输入你们的游戏服务器网址，也可以直接粘贴带房间码的邀请链接。", 14, MUTED);
-        guide.setPadding(0, dp(4), 0, dp(9));
-        form.addView(guide);
-        EditText address = new EditText(this);
-        address.setSingleLine(true);
-        address.setTextColor(Color.WHITE);
-        address.setHintTextColor(MUTED);
-        address.setHint("https://你的服务器 或 http://192.168.1.2:3000");
-        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        address.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        address.setTextSize(15);
-        address.setPadding(dp(12), 0, dp(12), 0);
-        address.setBackground(rounded(DARK, 8));
-        address.setText(attemptedAddress);
-        address.setSelectAllOnFocus(true);
-        form.addView(address, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(45)));
-        TextView notice = text(problem, 13, Color.rgb(255, 168, 148));
-        notice.setPadding(0, dp(4), 0, dp(4));
-        form.addView(notice);
-        Button join = new Button(this);
-        join.setText("打开游戏厅");
-        join.setTextColor(DARK);
-        join.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        join.setMinHeight(dp(42));
-        join.setBackground(rounded(LIME, 8));
-        form.addView(join);
-        join.setOnClickListener(view -> {
-            attemptedAddress = address.getText().toString().trim();
-            Uri server = serverUri(attemptedAddress);
-            if (server == null) {
-                notice.setText("请输入有效的 HTTP 或 HTTPS 服务器地址。");
-                return;
+        network.setListener(null);
+        network.leave();
+
+        String savedUrl = prefs.getString(PREF_SERVER, "http://127.0.0.1:3000");
+        String savedPass = prefs.getString(PREF_PASS, "");
+
+        root.removeAllViews();
+        lobbyView = new LobbyView(this, haptics, savedUrl, savedPass, new LobbyView.Callback() {
+            @Override
+            public void onStartSolo(String gameId) {
+                launchGame(gameId, false);
             }
-            InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (keyboard != null) keyboard.hideSoftInputFromWindow(address.getWindowToken(), 0);
-            openServer(server);
+
+            @Override
+            public void onCreateOnline(String gameId, String serverUrl, String password) {
+                saveConfig(serverUrl, password);
+                onToast("正在创建联机房间…");
+                network.createRoom(serverUrl, password, gameId, new NetworkClient.TicketCallback() {
+                    @Override
+                    public void onSuccess(NetworkClient.RoomTicket ticket) {
+                        onToast("房间已创建！邀请码: " + ticket.code);
+                        launchGame(ticket.game, true);
+                    }
+
+                    @Override
+                    public void onFailure(String error) {
+                        onToast("建房失败: " + error);
+                    }
+                });
+            }
+
+            @Override
+            public void onJoinOnline(String serverUrl, String password, String roomCode) {
+                saveConfig(serverUrl, password);
+                onToast("正在加入房间 " + roomCode + "…");
+                network.joinRoom(serverUrl, password, roomCode, new NetworkClient.TicketCallback() {
+                    @Override
+                    public void onSuccess(NetworkClient.RoomTicket ticket) {
+                        onToast("已加入房间 " + ticket.code + "！");
+                        launchGame(ticket.game, true);
+                    }
+
+                    @Override
+                    public void onFailure(String error) {
+                        onToast("加入失败: " + error);
+                    }
+                });
+            }
+
+            @Override
+            public void onSaveServerConfig(String serverUrl, String password) {
+                saveConfig(serverUrl, password);
+                onToast("服务器设置已保存");
+            }
         });
-        address.setOnEditorActionListener((view, action, event) -> {
-            if (action != EditorInfo.IME_ACTION_GO) return false;
-            join.performClick();
-            return true;
-        });
-        form.setFocusableInTouchMode(true);
-        form.requestFocus();
-        root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
-        connection = scroll;
+        root.addView(lobbyView, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         immerse();
     }
 
-    private static Uri serverUri(String address) {
-        if (address.isEmpty() || address.matches(".*\\s.*")) return null;
-        Uri uri = Uri.parse(address.contains("://") ? address : "https://" + address);
-        String scheme = uri.getScheme();
-        int port = uri.getPort();
-        if (!("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme)) || uri.getHost() == null
-            || uri.getHost().isEmpty() || uri.getUserInfo() != null || port == 0 || port > 65535) return null;
-        return uri.normalizeScheme();
+    private void saveConfig(String url, String pass) {
+        prefs.edit().putString(PREF_SERVER, url).putString(PREF_PASS, pass).apply();
     }
 
-    private static int port(Uri uri) {
-        if (uri.getPort() != -1) return uri.getPort();
-        return "https".equals(uri.getScheme()) ? 443 : 80;
-    }
-
-    private boolean permitted(Uri target) {
-        if (home == null || !home.getHost().equalsIgnoreCase(target.getHost()) || target.getUserInfo() != null) return false;
-        boolean upgrade = "http".equals(home.getScheme()) && "https".equals(target.getScheme())
-            && port(home) == 80 && port(target) == 443;
-        if (upgrade) home = target;
-        return upgrade || home.getScheme().equals(target.getScheme()) && port(home) == port(target);
-    }
-
-    private void openServer(Uri address) {
-        if (connection != null) {
-            root.removeView(connection);
-            connection = null;
+    private void launchGame(String gameId, boolean online) {
+        root.removeAllViews();
+        NetworkClient net = online ? network : null;
+        if ("hockey".equals(gameId)) {
+            activeGame = new HockeyGameView(this, haptics, sound, net, this);
+        } else if ("pool".equals(gameId)) {
+            activeGame = new PoolGameView(this, haptics, sound, net, this);
+        } else if ("carry".equals(gameId)) {
+            activeGame = new CarryGameView(this, haptics, sound, net, this);
+        } else {
+            activeGame = new BeadsGameView(this, haptics, sound, net, this);
         }
-        String saved = address.buildUpon().clearQuery().fragment(null).build().toString();
-        if (web != null && address.getQuery() == null && address.equals(home) && web.getUrl() != null) {
-            web.setVisibility(View.VISIBLE);
-            immerse();
-            return;
+
+        if (online) {
+            network.setListener(new NetworkClient.Listener() {
+                @Override
+                public void onState(JSONObject snapshot) {
+                    GameView g = activeGame;
+                    if (g != null) g.onServerSnapshot(snapshot);
+                }
+
+                @Override
+                public void onClosed(String reason) {
+                    onToast(reason);
+                    onExitGame();
+                }
+
+                @Override
+                public void onError(String message) {
+                    onToast("网络断开: " + message);
+                }
+            });
         }
-        if (web != null) {
-            root.removeView(web);
-            web.destroy();
-        }
-        preferences.edit().putString(PREF_SERVER, saved).apply();
-        home = address;
-        web = new WebView(this);
-        web.setBackgroundColor(DARK);
-        WebSettings config = web.getSettings();
-        config.setJavaScriptEnabled(true);
-        config.setDomStorageEnabled(true);
-        config.setAllowFileAccess(false);
-        config.setAllowContentAccess(false);
-        config.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        web.setWebChromeClient(new WebChromeClient());
-        web.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return request.isForMainFrame() && !permitted(request.getUrl());
-            }
 
-            @Override
-            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (view == web && request.isForMainFrame()) connectionFailed("连不上游戏服务器，请检查地址和网络。");
-            }
-
-            @Override
-            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
-                if (view == web && request.isForMainFrame()) connectionFailed("服务器返回 " + response.getStatusCode() + "。请检查游戏服务是否正在运行。");
-            }
-        });
-        root.addView(web, 0, new FrameLayout.LayoutParams(-1, -1));
-        web.loadUrl(address.toString());
-        immerse();
-    }
-
-    private void connectionFailed(String problem) {
-        WebView failed = web;
-        web = null;
-        root.removeView(failed);
-        failed.destroy();
-        showConnection(problem);
-    }
-
-    @Override
-    protected void onPause() {
-        if (web != null) {
-            web.evaluateJavascript("window.dispatchEvent(new Event('blur'))", null);
-            web.onPause();
-        }
-        super.onPause();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (web != null) web.onResume();
+        root.addView(activeGame, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        activeGame.startLoop();
         immerse();
     }
 
     @Override
-    public void onBackPressed() {
-        if (connection != null) super.onBackPressed();
-        else {
-            if (web != null && web.getUrl() != null && home != null) {
-                attemptedAddress = home.buildUpon().clearQuery().fragment(null).toString();
-                home = Uri.parse(attemptedAddress);
+    public void onExitGame() {
+        runOnUiThread(this::showLobby);
+    }
+
+    @Override
+    public void onRequestPhotoPick() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        startActivityForResult(intent, REQ_PICK_PHOTO);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_PHOTO && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                Bitmap bmp = BitmapFactory.decodeStream(is);
+                if (bmp != null && activeGame != null) {
+                    activeGame.onPhotoSelected(bmp);
+                }
+            } catch (Throwable t) {
+                onToast("读取照片失败: " + t.getMessage());
             }
-            showConnection("");
         }
     }
 
     @Override
-    protected void onDestroy() {
-        if (web != null) {
-            root.removeView(web);
-            web.destroy();
-        }
-        super.onDestroy();
+    public void onToast(String message) {
+        runOnUiThread(() -> Toast.makeText(ArcadeActivity.this, message, Toast.LENGTH_SHORT).show());
     }
 }
