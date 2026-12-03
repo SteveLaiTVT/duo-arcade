@@ -1,7 +1,7 @@
-import { carryGround, carryLevel, carryLevels } from './carry.js'
+import { carryGround, carryLevel, carryLevels, carrySupply, carrySupplyRadius } from './carry.js'
 
 const images = new Map()
-const cast = ['rear-a', 'rear-b', 'front-a', 'front-b', 'coffin', 'stones', 'arch', 'rise', 'lamp', 'bell', 'shrubs']
+const cast = ['rear-a', 'rear-b', 'front-a', 'front-b', 'coffin', 'stones', 'arch', 'rise', 'lamp', 'bell', 'shrubs', 'supply', 'bier']
 const seatInk = ['#a9e8fe', '#ffc1d4']
 let reducedMotion
 
@@ -95,11 +95,12 @@ function drawBearer(c, pose, index, secondFrame) {
   c.restore()
 }
 
-function drawLoad(c, a, b, sway) {
+function drawLoad(c, a, b, sway, dock, lowering) {
   const span = Math.hypot(b.handX - a.handX, b.handY - a.handY)
   c.save()
-  c.translate((a.handX + b.handX) / 2, (a.handY + b.handY) / 2)
-  c.rotate(Math.atan2(b.handY - a.handY, b.handX - a.handX))
+  const x = (a.handX + b.handX) / 2, y = (a.handY + b.handY) / 2
+  c.translate(x + (dock.x - x) * lowering, y + (dock.y - y) * lowering)
+  c.rotate(Math.atan2(b.handY - a.handY, b.handX - a.handX) * (1 - lowering))
   c.fillStyle = '#352124'
   c.fillRect(-span / 2 - 13, -2, span + 26, 7)
   c.fillStyle = '#c79356'
@@ -111,13 +112,17 @@ function drawLoad(c, a, b, sway) {
   const image = art('coffin')
   if (image) {
     const width = span * .85, height = width * image.height / image.width
-    c.rotate(sway * .045)
+    c.rotate(sway * .045 * (1 - lowering))
     c.drawImage(image, -width / 2, -height, width, height)
   }
   c.restore()
 }
 
 function platform(c, x, floor) {
+  if (art('bier')) {
+    sprite(c, 'bier', x, floor + 3, 64)
+    return
+  }
   c.fillStyle = '#3e3040'
   c.fillRect(x - 68, floor - 47, 136, 49)
   c.fillStyle = '#997462'
@@ -130,6 +135,43 @@ function platform(c, x, floor) {
     c.fillStyle = '#674d55'
     c.fillRect(x + i * 25 - 9, floor - 30, 18, 10)
   }
+}
+
+function drawSupply(c, s, x, y, scale, calm) {
+  const supply = carrySupply(s), active = !supply.claimed && supply.near
+  c.save()
+  c.globalAlpha = supply.claimed ? .52 : 1
+  c.strokeStyle = active ? '#c8ffed' : '#8be5cd91'
+  c.lineWidth = active ? 2 : 1
+  c.beginPath()
+  c.ellipse(x, y - 2, carrySupplyRadius * scale, 8, 0, 0, Math.PI * 2)
+  c.stroke()
+  if (art('supply')) sprite(c, 'supply', x, y - 5, 69)
+  else {
+    c.fillStyle = '#a2f4d0'
+    c.fillRect(x - 7, y - 44, 14, 19)
+    c.fillStyle = '#778e91'
+    c.fillRect(x - 3, y - 25, 6, 20)
+  }
+  const badgeY = y - 88 - (!calm && active ? Math.sin(s.t * 5) * 2 : 0)
+  c.fillStyle = '#182633f4'
+  c.beginPath()
+  c.arc(x, badgeY, 10, 0, 2 * Math.PI)
+  c.fill()
+  c.stroke()
+  if (supply.progress > 0 && !supply.claimed) {
+    c.lineWidth = 3
+    c.strokeStyle = '#afffe1'
+    c.beginPath()
+    c.arc(x, badgeY, 10, -Math.PI / 2, -Math.PI / 2 + supply.progress * 2 * Math.PI)
+    c.stroke()
+  }
+  c.font = 'bold 12px "Noto Sans CJK SC","PingFang SC",sans-serif'
+  c.fillStyle = '#b4ffe5'
+  c.textAlign = 'center'
+  c.textBaseline = 'middle'
+  c.fillText(supply.claimed ? '✓' : '+', x, badgeY + .5)
+  c.restore()
 }
 
 export function drawCarry(c, s, layout, seat) {
@@ -171,7 +213,10 @@ export function drawCarry(c, s, layout, seat) {
     }
   }
   const end = worldX(level.length)
-  if (level.landing && end < w + 85) platform(c, end + 15, floorAt(end))
+  const dock = { x: end + 21, y: floorAt(end) - 45 }
+  if (level.landing && end < w + 85) platform(c, dock.x, floorAt(end))
+  const aid = worldX(level.supply)
+  if (aid > -80 && aid < w + 80) drawSupply(c, s, aid, floorAt(aid), scale, calm)
   const wave = s.stride * 2.54, swing = Math.sin(wave) * Math.min(1, Math.abs(s.speed) * .44)
   const height = mobile ? 115 : 136
   const poses = [-span, span].map((delta, i) => {
@@ -186,7 +231,7 @@ export function drawCarry(c, s, layout, seat) {
     }
   })
   for (const pose of poses) shadow(c, pose.x, pose.ground + 2, 30, 5)
-  drawLoad(c, poses[0], poses[1], calm ? 0 : s.sway)
+  drawLoad(c, poses[0], poses[1], calm ? 0 : s.sway, dock, level.landing ? s.settled : 0)
   poses.forEach((pose, i) => drawBearer(c, pose, i, Math.sin(wave) * (i ? -1 : 1) > 0))
   if (!calm && (bump || Math.abs(swing) > .62)) {
     c.fillStyle = bump ? '#ffce91c9' : '#e8c8a467'

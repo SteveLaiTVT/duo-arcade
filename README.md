@@ -81,6 +81,10 @@ Android 的 APK 启动后会锁定横屏。第一次打开时，输入服务器�
 
 硬撞会熄灭一盏护送灯。三盏灯都用完后，两人可以从本关已点亮的中途路灯重试。碰到路障时也可以倒退一点，再调整姿势。
 
+青绿色圆点标记灯芯补给：入圈后两人同步轻推或一起停稳，等进度圈走满即可拾取；有缺灯会补回一盏，满灯只记拾取。每关一次，不影响原来的过关条件。钟台放置时画面中棺木会随进度落座。
+
+灯芯站和钟台的原始 Blender 生成脚本在 `tools/render-carry-props.py`。可用 `blender -b --python-exit-code 1 --python tools/render-carry-props.py -- /tmp/duo-carry-art` 重渲染 RGBA PNG，再按透明边界裁切并转为 WebP，游戏运行不需要 Blender。
+
 ![横屏下的双人抬棺，画面两侧是前进和抬高的摇杆](docs/carry.webp)
 
 ## 你猜我找

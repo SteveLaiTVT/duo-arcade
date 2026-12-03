@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { applyInput, createGame, tick } from '../public/engine.js'
-import { carryGround, carryLevel, carryPoseReady } from '../public/carry.js'
+import { carryGround, carryLevel, carryPoseReady, carrySupply, carrySupplyRadius } from '../public/carry.js'
 import { practicePartner } from '../public/practice.js'
 
 const drive = (s, seat, value) => applyInput(s, seat, { type: 'drive', value })
@@ -133,4 +133,52 @@ test('失败保留本关路灯，练习搭档能跟着慢走并独立调整前�
   assert.equal(retry.distance, level.checkpoint)
   assert.equal(retry.hearts, 3)
   assert.equal(retry.next, 1)
+})
+
+test('灯芯感应需要进范围并保持两人同步，快冲或一人过猛不能触发', () => {
+  const s = createGame('carry')
+  const supply = carryLevel(s).supply
+  s.next = 1
+  s.hearts = 2
+  s.distance = supply - carrySupplyRadius - .01
+  advance(s, 60, 0, 0)
+  assert.equal(s.supplied, false)
+  s.distance = supply - carrySupplyRadius - .03
+  s.speed = 5
+  advance(s, 34, 1, 1)
+  assert.equal(s.hearts, 2)
+  assert.equal(s.supplied, false)
+  s.distance = supply
+  s.speed = 0
+  advance(s, 12, 0, 0)
+  assert.ok(carrySupply(s).progress > 0)
+  advance(s, 10, .7, 0)
+  assert.equal(carrySupply(s).progress, 0)
+  advance(s, 40, .32, .33)
+  assert.equal(s.hearts, 3)
+  assert.equal(s.cue, 'supply')
+  assert.equal(s.supplied, true)
+  const event = s.event
+  s.hearts = 2
+  s.distance = supply
+  advance(s, 55, 0, 0)
+  assert.equal(s.event, event)
+  assert.equal(s.hearts, 2)
+})
+
+test('满灯拾取不溢出；重试同关不会重生已拾取灯芯，新关卡各自有补给', () => {
+  const s = createGame('carry')
+  s.distance = carryLevel(s).supply
+  s.next = 1
+  advance(s, 40, 0, 0)
+  assert.equal(s.supplied, true)
+  assert.equal(s.hearts, 3)
+  s.result = 'failed'
+  const retry = createGame('carry', 1, s)
+  assert.equal(retry.supplied, true)
+  assert.equal(retry.supplyHold, 1)
+  s.result = 'team'
+  const bridge = createGame('carry', 2, s)
+  assert.equal(bridge.supplied, false)
+  assert.notEqual(carryLevel(bridge).supply, carryLevel(s).supply)
 })

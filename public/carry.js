@@ -1,5 +1,8 @@
 export const carryRoles = ['后杠', '前杠']
 export const carryTopSpeed = 5.2
+export const carrySupplyRadius = 1.3
+const supplyTime = .55
+const supplyMaxDrive = .44 // Includes the keyboard's Shift slow pace (.43).
 
 const obstacles = {
   stones: { art: 'stones', name: '苔石坎', lift: [1, 1] },
@@ -10,11 +13,11 @@ const obstacles = {
 }
 
 export const carryLevels = [
-  { name: '松灯小径', art: 'grove', length: 33, checkpoint: 17,
+  { name: '松灯小径', art: 'grove', length: 33, checkpoint: 17, supply: 14.5,
     gates: [[10, 'stones'], [24, 'arch']], terrain: [[0, 0], [33, 0]] },
-  { name: '月牙石桥', art: 'bridge', length: 44, checkpoint: 21,
+  { name: '月牙石桥', art: 'bridge', length: 44, checkpoint: 21, supply: 18.3,
     gates: [[11, 'rise'], [24, 'arch'], [33, 'fall']], terrain: [[0, 0], [6, 0], [17, 1.45], [26, 1.45], [37, 0], [44, 0]] },
-  { name: '晨钟庭院', art: 'court', length: 46, checkpoint: 23,
+  { name: '晨钟庭院', art: 'court', length: 46, checkpoint: 23, supply: 26,
     gates: [[11, 'steps'], [20, 'arch'], [30, 'steps']], landing: true,
     terrain: [[0,0], [8,0], [11,.38], [13,.38], [16,0], [27,0], [30,.53], [32,.53], [35,0], [46,0]] }
 ].map(level => ({
@@ -42,12 +45,13 @@ export function carryGround(s, meter) {
 export function createCarry(previous) {
   const retry = previous?.result === 'failed'
   const level = retry ? previous.level : previous ? (previous.level + 1) % carryLevels.length : 0
-  const checkpoint = retry ? previous.checkpoint : 0
+  const checkpoint = retry ? previous.checkpoint : 0, supplied = Boolean(retry && previous.supplied)
   return {
     level, checkpoint, distance: checkpoint, next: carryLevels[level].gates.filter(gate => gate.at < checkpoint).length,
     hearts: 3, throttle: [0, 0], driveAt: [-1, -1], lift: [idleHeight, idleHeight], height: [idleHeight, idleHeight],
     speed: 0, stride: 0, sway: 0, settled: 0, strain: 0, blocked: false, contact: -1,
-    recoverUntil: 0, cue: checkpoint ? 'retry' : 'start', cueAt: 0, stableTime: 0, movingTime: 0
+    recoverUntil: 0, cue: checkpoint ? 'retry' : 'start', cueAt: 0, stableTime: 0, movingTime: 0,
+    supplied, supplyHold: supplied ? 1 : 0
   }
 }
 
@@ -81,6 +85,27 @@ export function carryInput(s, seat, input) {
 
 export function carryPoseReady(s, gate, seat) {
   return !gate || (gate.lift[seat] ? s.lift[seat] >= .67 : s.lift[seat] <= .34)
+}
+
+export function carrySupply(s) {
+  const at = carryLevel(s).supply, offset = at - s.distance
+  const near = Math.abs(offset) <= carrySupplyRadius
+  const ready = near && !s.supplied && Math.abs(s.speed) <= carryTopSpeed * supplyMaxDrive &&
+    s.throttle.every(v => v >= -.08 && v <= supplyMaxDrive) &&
+    Math.abs(s.throttle[0] - s.throttle[1]) <= .16 && s.t >= s.recoverUntil
+  return { at, offset, near, ready, claimed: Boolean(s.supplied), progress: s.supplyHold ?? 0 }
+}
+
+function tickSupply(s, dt) {
+  if (s.supplied) return
+  const supply = carrySupply(s)
+  if (!supply.ready) { s.supplyHold = 0; return }
+  s.supplyHold = Math.min(1, supply.progress + dt / supplyTime)
+  if (s.supplyHold < 1) return
+  s.supplied = true
+  const restored = s.hearts < 3
+  s.hearts = Math.min(3, s.hearts + 1)
+  report(s, 'supply', restored ? '拾到灯芯，补回一盏护送灯' : '拾到灯芯，护送灯已满')
 }
 
 function touchObstacle(s, gate, drive) {
@@ -118,7 +143,7 @@ export function tickCarry(s, dt) {
   s.strain = approach(s.strain, Math.min(1, Math.abs(rear - front)), dt * 3.8)
   const swaying = (rear - front) * .22 + Math.sign(s.speed) * Math.abs(s.speed) * .012
   s.sway = approach(s.sway, swaying, (s.t < s.recoverUntil ? 1.6 : 3.1) * dt)
-  if (s.t < s.recoverUntil) return
+  if (s.t < s.recoverUntil) { if (!s.supplied) s.supplyHold = 0; return }
 
   const accelerating = Math.sign(desired) === Math.sign(s.speed) && Math.abs(desired) > Math.abs(s.speed) || s.speed === 0
   s.speed = approach(s.speed, desired, dt * (accelerating ? 10 : 18))
@@ -144,6 +169,7 @@ export function tickCarry(s, dt) {
   }
   const moved = next - s.distance
   s.distance = next
+  tickSupply(s, dt)
   s.stride += moved
   if (Math.abs(moved) > .002) {
     s.movingTime += dt

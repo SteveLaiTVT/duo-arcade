@@ -49,6 +49,7 @@ function playFeedback(r) {
     if (s.cue === 'bump') { beep(120,.19); beep(83,.15,.07); haptic([55,35,32]) }
     if (s.cue === 'block') { beep(151,.08); haptic(18) }
     if (s.cue === 'clear') beep(523,.13)
+    if (s.cue === 'supply') { beep(659,.14); beep(880,.17,.09); haptic(18) }
     if (s.cue === 'checkpoint' || s.cue === 'finish') {
       const notes = s.cue === 'finish' ? [392,494,587,784] : [494,587,740]
       notes.forEach((note, i) => beep(note,.22,i*.12))

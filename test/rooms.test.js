@@ -75,6 +75,13 @@ test('服务口令保护双方，断开的房间过期，静态资源可从首�
   await new Promise(r=>setTimeout(r,165))
   assert.equal((await post('/api/rooms/'+p.code+'/join',{password:'pair-test'})).status,404)
   for(const path of ['/','/app.js','/style.css','/art/hockey.webp','/art/carry.webp'])assert.equal((await fetch(base+path)).status,200)
+  for (const name of ['supply','bier']) {
+    const art = await fetch(base + '/art/carry/' + name + '.webp')
+    assert.equal(art.status, 200)
+    assert.equal(art.headers.get('content-type'), 'image/webp')
+    const bytes = Buffer.from(await art.arrayBuffer())
+    assert.equal(bytes.toString('ascii',8,12), 'WEBP')
+  }
 })
 
 test('两端能看到气垫球、台球、陀螺和抬棺的对方操作',async t=>{
@@ -130,6 +137,32 @@ test('抬棺断线时收回推杆输入，重连后两人重新配合', async t 
   await drive(p, 2)
   const moving = await Promise.all([a, b].map(player => player.until(frame => frame.state.distance > .3 && frame.state.speed > 1)))
   assert.ok(moving.every(frame => frame.state.throttle.every(value => value === 1)))
+})
+
+test('联机两座位收到相同的灯芯拾取状态', { timeout: 11000 }, async t => {
+  const { post, open } = await host(t)
+  const p = (await post('/api/rooms', { game: 'carry' })).value
+  const path = '/api/rooms/' + p.code + '/'
+  const a = await open(p), q = (await post(path + 'join', {})).value, b = await open(q)
+  let frame = await a.until(f => f.phase === 'playing')
+  const sequences = [0, 0]
+  async function input(value) {
+    await Promise.all([p,q].map(async (player, i) => {
+      const events = [{seq:++sequences[i],type:'height',value:1},
+        {seq:++sequences[i],type:'drive',value}]
+      assert.equal((await post(path + 'input', { round: 1, events }, player.token)).status,200)
+    }))
+  }
+  while (!frame.state.supplied) {
+    await input(frame.state.distance < 11.4 ? 1 : .43)
+    const previous = frame.state.t
+    frame = await a.until(f => f.state.supplied || f.state.t >= previous + .12)
+  }
+  const matching = await b.until(f => f.state.supplied)
+  assert.equal(frame.state.cue, 'supply')
+  assert.equal(matching.state.event, frame.state.event)
+  assert.equal(matching.state.hearts, 3)
+  assert.equal(matching.state.supplyHold, 1)
 })
 
 test('捉迷藏房间按两个座位发送状态，搜寻者看不到布置中的道具', async t => {
