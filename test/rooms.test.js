@@ -101,34 +101,52 @@ test('两端能看到气垫球、台球、陀螺和抬棺的对方操作',async 
       await Promise.all([a.until(test),b.until(test)])
     }
     if(game==='carry'){
-      await Promise.all([send(p,[{type:'step'}]),send(q,[{type:'step'}])])
-      const test=f=>f.state.distance===4
+      await Promise.all([send(p,[{type:'drive',value:1}]),send(q,[{type:'drive',value:.65}])])
+      const test=f=>f.state.distance>.5&&f.state.speed>1.5
       await Promise.all([a.until(test),b.until(test)])
     }
     await post(path+'leave',{},p.token);a.stop();b.stop()
   }
 })
 
-test('抬棺断线时收回未配对的脚步，重连后两人重新出步', async t => {
+test('抬棺断线时收回推杆输入，重连后两人重新配合', async t => {
   const { post, open } = await host(t)
   const p = (await post('/api/rooms', { game: 'carry' })).value
   const path = '/api/rooms/' + p.code + '/'
   const a = await open(p), q = (await post(path + 'join', {})).value
   let b = await open(q)
   await a.until(frame => frame.phase === 'playing')
-  const step = (player, seq) => post(path + 'input', { round: 1, events: [{ seq, type: 'step' }] }, player.token)
-  await step(p, 1)
-  await b.until(frame => frame.state.steps[0] >= 0)
+  const drive = (player, seq) => post(path + 'input', { round: 1, events: [{ seq, type: 'drive', value: 1 }] }, player.token)
+  await drive(p, 1)
+  await b.until(frame => frame.state.throttle[0] === 1)
   b.stop()
   const paused = await a.until(frame => frame.phase === 'paused')
-  assert.deepEqual(paused.state.steps, [-1, -1])
+  assert.deepEqual(paused.state.throttle, [0, 0])
   b = await open(q)
   await b.until(frame => frame.phase === 'playing')
-  await step(q, 1)
-  const waiting = await a.until(frame => frame.state.steps[1] >= 0)
-  assert.equal(waiting.state.motion, null)
-  await step(p, 2)
-  await Promise.all([a, b].map(player => player.until(frame => frame.state.distance > 0 && frame.state.distance < 3)))
-  const landed = await Promise.all([a, b].map(player => player.until(frame => frame.state.distance >= 3 && !frame.state.motion)))
-  assert.equal(landed[0].state.distance, landed[1].state.distance)
+  await drive(q, 1)
+  const waiting = await a.until(frame => frame.state.throttle[1] === 1)
+  assert.equal(waiting.state.speed, 0)
+  await drive(p, 2)
+  const moving = await Promise.all([a, b].map(player => player.until(frame => frame.state.distance > .3 && frame.state.speed > 1)))
+  assert.ok(moving.every(frame => frame.state.throttle.every(value => value === 1)))
+})
+
+test('捉迷藏房间按两个座位发送状态，搜寻者看不到布置中的道具', async t => {
+  const { post, open } = await host(t)
+  const first = (await post('/api/rooms', { game: 'hunt' })).value
+  const path = '/api/rooms/' + first.code + '/'
+  const a = await open(first)
+  const second = (await post(path + 'join', {})).value
+  const b = await open(second)
+  const [hider, seeker] = await Promise.all([a, b].map(player => player.until(frame => frame.phase === 'playing')))
+  assert.equal(hider.state.copy, 'crate')
+  assert.ok(hider.state.items.length > 20)
+  assert.equal(seeker.state.camera, null)
+  assert.deepEqual(seeker.state.items, [])
+  await post(path + 'input', { round: 1, events: [{ seq: 1, type: 'hunt-action' }] }, first.token)
+  await a.until(frame => frame.state.camera?.guise === 'crate')
+  const covered = await b.until(frame => frame.state.t > seeker.state.t + .18)
+  assert.equal(covered.state.event, seeker.state.event)
+  assert.equal(covered.state.message, '')
 })

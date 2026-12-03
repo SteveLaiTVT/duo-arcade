@@ -1,5 +1,6 @@
 import { gameById, patterns } from './games.js'
 import { carryInput, createCarry, tickCarry } from './carry.js'
+import { createHunt, huntInput, tickHunt } from './hunt.js'
 
 export const W = 800
 export const H = 440
@@ -8,6 +9,7 @@ export const board = { x: 394, y: 43, cell: 29 }
 export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
 const finite = Number.isFinite
 const unit = (x, y) => { const d = Math.hypot(x, y) || 1; return [x / d, y / d] }
+const axis = (x, y) => { const d = Math.max(1, Math.hypot(x, y)); return [x / d, y / d] }
 const body = (x, y) => ({ x, y, vx: 0, vy: 0 })
 const steering = (x, y) => ({ ...body(x, y), tx: x, ty: y, dx: 0, dy: 0, keys: false })
 const cueBall = () => ({ ...body(202, 220), id: 0, down: false })
@@ -40,7 +42,8 @@ export function createGame(id, variation = 0, previous = null) {
   }
   if (id === 'tops') resetTops(s)
   if (id === 'beads') Object.assign(s, { pattern: variation % patterns.length, cells: Array(144).fill(0), correct: 0, marks: [-1, -1], placed: [0, 0] })
-  if (id === 'carry') Object.assign(s, createCarry(variation, previous))
+  if (id === 'carry') Object.assign(s, createCarry(previous))
+  if (id === 'hunt') Object.assign(s, createHunt(variation, previous))
   return s
 }
 
@@ -72,7 +75,7 @@ function setSteer(p, e) {
 }
 
 function steerDirection(p) {
-  if (p.keys) return unit(p.dx, p.dy)
+  if (p.keys) return axis(p.dx, p.dy)
   const x = p.tx - p.x, y = p.ty - p.y
   const scale = Math.max(24, Math.hypot(x, y))
   return [x / scale, y / scale]
@@ -96,6 +99,7 @@ export function applyInput(s, seat, e) {
   if (s.id === 'hockey') return setSteer(s.pads[seat], e)
   if (s.id === 'beads') return beadInput(s, seat, e)
   if (s.id === 'carry') return carryInput(s, seat, e)
+  if (s.id === 'hunt') return huntInput(s, seat, e)
   if (s.id === 'pool') {
     if (seat !== s.turn || s.moving || !finite(e.angle)) return false
     if (e.type !== 'aim' && e.type !== 'shoot') return false
@@ -129,7 +133,7 @@ function hockey(s, dt) {
     const lo = i ? 424 : 66, hi = i ? 734 : 376
     const ox = p.x, oy = p.y
     if (p.keys) {
-      const [dx, dy] = unit(p.dx, p.dy)
+      const [dx, dy] = axis(p.dx, p.dy)
       p.x += dx * 550 * dt
       p.y += dy * 550 * dt
     } else {
@@ -288,4 +292,5 @@ export function tick(s, dt) {
   else if (s.id === 'pool') pool(s, dt)
   else if (s.id === 'tops') tops(s, dt)
   else if (s.id === 'carry') tickCarry(s, dt)
+  else if (s.id === 'hunt') tickHunt(s, dt)
 }

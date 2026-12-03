@@ -1,14 +1,13 @@
-import { carryRoad, carrySceneIndex, carryScenes, routeLength, strideFraction } from './carry.js'
+import { carryGround, carryLevel, carryLevels } from './carry.js'
 
 const images = new Map()
-const props = ['stones', 'arch', 'rise', 'lamp', 'bell', 'shrubs']
-const troupe = ['rear-a', 'rear-b', 'front-a', 'front-b', 'coffin']
+const cast = ['rear-a', 'rear-b', 'front-a', 'front-b', 'coffin', 'stones', 'arch', 'rise', 'lamp', 'bell', 'shrubs']
 const seatInk = ['#a9e8fe', '#ffc1d4']
 let reducedMotion
 
 export function preloadCarryArt() {
   if (images.size) return
-  for (const name of [carryScenes[0].art, ...troupe, ...props, ...carryScenes.slice(1).map(scene => scene.art)]) {
+  for (const name of ['grove', ...cast, ...carryLevels.slice(1).map(level => level.art)]) {
     const image = new Image()
     image.src = '/art/carry/' + name + '.webp'
     images.set(name, image)
@@ -21,7 +20,7 @@ function art(name) {
   return image?.complete && image.naturalWidth ? image : null
 }
 
-function groundSprite(c, name, x, y, height, flipped = false) {
+function sprite(c, name, x, y, height, flipped = false) {
   const image = art(name)
   if (!image) return
   const width = height * image.width / image.height
@@ -32,37 +31,48 @@ function groundSprite(c, name, x, y, height, flipped = false) {
   c.restore()
 }
 
-function backdrop(c, scene, distance, w, h) {
-  const image = art(scene.art)
+function scenery(c, image, distance, w, h, floorAt) {
   if (!image) return
-  const scale = Math.max(w / image.width, h / image.height) * 1.045
+  const scale = Math.max(w / image.width, h / image.height) * 1.095
   const width = image.width * scale, height = image.height * scale
-  const pan = .24 + .50 * Math.min(1, Math.max(0, (distance - scene.at) / 32))
-  c.drawImage(image, (w - width) * pan, (h - height) * .75, width, height)
+  c.drawImage(image, (w - width) * (.28 + .012 * distance), (h - height) * .75, width, height)
+  c.save()
+  c.beginPath()
+  c.moveTo(0, h)
+  for (let x = 0; x <= w + 16; x += 16) c.lineTo(x, floorAt(x) - 14)
+  c.lineTo(w, h)
+  c.closePath()
+  c.clip()
+  const offset = distance * 26 % width
+  const source = Math.round(image.height * .82), band = image.height - source
+  for (let x = -offset; x < w; x += width) c.drawImage(image, 0, source, image.width, band, x, h * .69, width, h * .32)
+  c.fillStyle = '#15122531'
+  c.fillRect(0, h * .69, w, h * .32)
+  c.restore()
 }
 
 function shadow(c, x, y, rx, ry) {
-  c.fillStyle = '#17132660'
+  c.fillStyle = '#17132666'
   c.beginPath()
   c.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2)
   c.fill()
 }
 
-function footTag(c, x, y, index, seat, ready) {
-  const text = 'P' + (index + 1) + (index === seat ? ' · 你' : '')
+function playerTag(c, pose, i, local) {
+  const name = local ? (i ? '你 · 前杠' : '你 · 后杠') : (i ? 'P2' : 'P1')
   c.font = 'bold 13px "Noto Sans CJK SC","PingFang SC",sans-serif'
-  const width = Math.ceil(c.measureText(text).width) + 16
-  c.fillStyle = ready ? '#304b42' : '#171d2be8'
-  c.strokeStyle = ready ? '#d5eeaa' : seatInk[index]
-  c.lineWidth = 1.2
+  const width = Math.ceil(c.measureText(name).width) + 16
+  c.fillStyle = '#141b28ec'
+  c.strokeStyle = seatInk[i]
+  c.lineWidth = local ? 1.6 : 1
   c.beginPath()
-  c.roundRect(x - width / 2, y, width, 21, 5)
+  c.roundRect(pose.x - width / 2, pose.ground + 10, width, 22, 5)
   c.fill()
   c.stroke()
-  c.fillStyle = ready ? '#edffcb' : seatInk[index]
+  c.fillStyle = seatInk[i]
   c.textAlign = 'center'
   c.textBaseline = 'middle'
-  c.fillText(text, x, y + 10.5)
+  c.fillText(name, pose.x, pose.ground + 21)
 }
 
 function drawBearer(c, pose, index, secondFrame) {
@@ -80,16 +90,16 @@ function drawBearer(c, pose, index, secondFrame) {
   c.restore()
   c.save()
   c.translate(x, waist)
-  c.transform(1, 0, swing + crouch * .07, 1, 0, 0)
+  c.transform(1, 0, swing + crouch * .12, 1, 0, 0)
   c.drawImage(image, 0, cut, image.width, image.height - cut, -width / 2, 0, width, foot - waist)
   c.restore()
 }
 
-function drawLoad(c, a, b, swing) {
-  const dx = b.handX - a.handX, dy = b.handY - a.handY, span = Math.hypot(dx, dy)
+function drawLoad(c, a, b, sway) {
+  const span = Math.hypot(b.handX - a.handX, b.handY - a.handY)
   c.save()
   c.translate((a.handX + b.handX) / 2, (a.handY + b.handY) / 2)
-  c.rotate(Math.atan2(dy, dx))
+  c.rotate(Math.atan2(b.handY - a.handY, b.handX - a.handX))
   c.fillStyle = '#352124'
   c.fillRect(-span / 2 - 13, -2, span + 26, 7)
   c.fillStyle = '#c79356'
@@ -100,115 +110,94 @@ function drawLoad(c, a, b, swing) {
   }
   const image = art('coffin')
   if (image) {
-    const width = span * .83, height = width * image.height / image.width
-    c.translate(0, -.5)
-    c.rotate(swing)
+    const width = span * .85, height = width * image.height / image.width
+    c.rotate(sway * .045)
     c.drawImage(image, -width / 2, -height, width, height)
   }
   c.restore()
 }
 
-function rampHeight(footX, rampX, descending) {
-  const along = (footX - rampX) * (descending ? -1 : 1)
-  if (along <= -65 || along >= 91) return 0
-  if (along > 60) {
-    const u = (along - 60) / 31
-    return 50 * (1 - u * u * (3 - 2 * u))
+function platform(c, x, floor) {
+  c.fillStyle = '#3e3040'
+  c.fillRect(x - 68, floor - 47, 136, 49)
+  c.fillStyle = '#997462'
+  c.fillRect(x - 77, floor - 50, 154, 10)
+  c.fillStyle = '#b89170'
+  c.fillRect(x - 77, floor - 51, 154, 3)
+  c.fillStyle = '#564153'
+  c.fillRect(x - 68, floor - 13, 136, 10)
+  for (let i = -2; i <= 2; i++) {
+    c.fillStyle = '#674d55'
+    c.fillRect(x + i * 25 - 9, floor - 30, 18, 10)
   }
-  return (along + 65) * .4
-}
-
-function dust(c, poses, age, bump) {
-  if (age < 0 || age > .38) return
-  const u = age / .38
-  c.save()
-  c.fillStyle = bump ? '#ffd99b' : '#ead1a4'
-  c.globalAlpha = (1 - u) * .8
-  for (const pose of poses) {
-    for (let i = 0; i < 4; i++) {
-      const x = pose.x - 12 - i * 3 - u * (8 + i * 5)
-      const y = pose.foot - 2 - Math.sin(u * Math.PI) * (3 + i * 2)
-      c.fillRect(x, y, 3 - i % 2, 2 + i % 2)
-    }
-  }
-  c.restore()
 }
 
 export function drawCarry(c, s, layout, seat) {
   preloadCarryArt()
-  const { width: w, height: h, mobile } = layout, d = s.distance
-  const calm = reducedMotion.matches, floor = h * .84, time = s.t
-  const groundScale = mobile ? 18 : 23, rear = w * (mobile ? .18 : .23), front = w * (mobile ? .56 : .51)
-  const middle = (rear + front) / 2, worldX = at => middle + (at - d) * groundScale
-  const chapter = carrySceneIndex(d), scene = carryScenes[chapter]
-  const age = time - s.cueAt, bump = s.cue === 'bump' && age < .4
+  const { width: w, height: h, mobile } = layout, distance = s.distance, level = carryLevel(s)
+  const calm = reducedMotion.matches, floor = h * .83
+  const scale = mobile ? 28 : 34, center = w * (mobile ? .43 : .44), span = 2.7
+  const worldX = meter => center + (meter - distance) * scale
+  const floorAt = x => floor - carryGround(s, (x - center) / scale + distance) * 17
+  const age = s.t - s.cueAt, bump = s.cue === 'bump' && age < .44
   c.save()
   c.beginPath()
   c.rect(0, 0, w, h)
   c.clip()
   c.fillStyle = '#242d49'
   c.fillRect(0, 0, w, h)
-  if (bump && !calm) c.translate(Math.sin(age * 64) * (1 - age / .4) * 2.5, 0)
+  if (bump && !calm) c.translate(Math.sin(age * 52) * (1 - age / .44) * 5, 0)
   c.imageSmoothingEnabled = false
-  const blend = art(scene.art) ? Math.min(1, (d - scene.at) / 4) : 0
-  if (chapter && blend < 1) backdrop(c, carryScenes[chapter - 1], d, w, h)
-  c.globalAlpha = chapter ? .08 + .92 * blend : 1
-  backdrop(c, scene, d, w, h)
-  c.globalAlpha = 1
-  if (!art(scene.art) && !art(carryScenes[Math.max(0, chapter - 1)].art)) {
-    c.fillStyle = '#e5d7bb'
-    c.textAlign = 'center'
-    c.font = '16px sans-serif'
-    c.fillText('正在载入' + scene.name + '…', w / 2, h * .42)
-  }
+  scenery(c, art(level.art), distance, w, h, floorAt)
   if (!calm) {
-    for (let i = 0; i < 12; i++) {
-      const x = ((i * 137 + 83 - d * 1.4) % w + w) % w
-      const y = h * (.33 + (i * 19 % 35) / 100) + Math.sin(time * .7 + i) * 3
-      c.fillStyle = 'rgba(255,224,150,' + (.42 + .27 * Math.sin(time * 1.4 + i * 17)) + ')'
+    for (let i = 0; i < 11; i++) {
+      const x = ((i * 137 + 83 - distance * 2) % w + w) % w
+      const y = h * (.34 + (i * 19 % 34) / 100) + Math.sin(s.t * .7 + i) * 3
+      c.fillStyle = 'rgba(255,224,150,' + (.48 + .25 * Math.sin(s.t * 1.4 + i * 17)) + ')'
       c.fillRect(x, y, 2, 2)
     }
   }
-  for (const post of carryScenes) {
-    const x = worldX(post.at) - (post.at ? 14 : 115)
-    if (x > -80 && x < w + 80) groundSprite(c, 'lamp', x, floor - 12, 110)
+  for (const meter of [0, level.checkpoint, level.length]) {
+    const x = worldX(meter) + (meter === level.length && level.landing ? 118 : -30)
+    if (x > -120 && x < w + 120) sprite(c, meter === level.length && level.landing ? 'bell' : 'lamp', x, floorAt(x) - 11, 115)
   }
-  const road = carryRoad(s)
-  for (const gate of road) {
+  for (const gate of level.gates) {
     const x = worldX(gate.at)
-    if (x < -150 || x > w + 150) continue
-    if (gate.type === 'arch') groundSprite(c, 'arch', x, floor + 1, 160)
-    else if (gate.type === 'stones') groundSprite(c, 'stones', x, floor + 1, 41)
-    else groundSprite(c, 'rise', x, floor + 2, 55, gate.type === 'fall')
-  }
-  const destination = worldX(routeLength)
-  if (destination < w + 140) groundSprite(c, 'bell', destination + 32, floor - 6, 170)
-  const fraction = strideFraction(s), gait = s.motion ? Math.sin(fraction * Math.PI) : 0
-  const beat = (s.stride % 2 ? 1 : -1) * gait
-  const height = mobile ? 120 : 131
-  const poses = [rear, front].map((center, i) => {
-    const crouch = 1 - s.lift[i], x = center + (calm ? 0 : beat * 2)
-    let terrain = 0
-    for (const gate of road) {
-      if (gate.type === 'rise' || gate.type === 'fall') {
-        terrain = Math.max(terrain, rampHeight(x, worldX(gate.at), gate.type === 'fall'))
-      }
+    if (x < -148 || x > w + 148) continue
+    if (gate.type === 'rise' || gate.type === 'fall') {
+      sprite(c, gate.art, x + (gate.type === 'rise' ? 10 : -10), floorAt(x) + 14, 41, gate.type === 'fall')
+    } else {
+      sprite(c, gate.art, x, floorAt(x) + 2, gate.type === 'arch' ? 164 : 38)
     }
-    const ground = floor - terrain
-    const foot = ground - gait * (calm ? 1 : 4)
-    const head = foot - height + crouch * 24
-    return { x, foot, ground, head, height, crouch, lean: -.03 * crouch - beat * .018,
-      swing: calm ? 0 : beat * .18, handX: x + height * .18, handY: head + height * .44 }
-  })
-  for (const pose of poses) shadow(c, pose.x, pose.ground + 1, 29 - gait * 3, 5)
-  shadow(c, middle + 15, floor - 1, (front - rear) * .39, 5)
-  drawLoad(c, poses[0], poses[1], calm ? 0 : beat * .012)
-  poses.forEach((pose, i) => drawBearer(c, pose, i, Boolean((s.stride + (fraction > .5 ? 1 : 0)) % 2)))
-  if (!calm) dust(c, poses, bump ? age : time - s.lastLanding, bump)
-  for (const at of [19, 48, 81]) {
-    const x = (worldX(at) - middle) * 1.12 + middle + 32
-    if (x > -90 && x < w + 90) groundSprite(c, 'shrubs', x, h + 15, 48)
   }
-  poses.forEach((pose, i) => footTag(c, pose.x, floor + 9, i, seat, s.steps[i] >= 0))
+  const end = worldX(level.length)
+  if (level.landing && end < w + 85) platform(c, end + 15, floorAt(end))
+  const wave = s.stride * 2.54, swing = Math.sin(wave) * Math.min(1, Math.abs(s.speed) * .44)
+  const height = mobile ? 115 : 136
+  const poses = [-span, span].map((delta, i) => {
+    const x = worldX(distance + delta) + s.throttle[i] * s.strain * (i ? 5 : -5)
+    const crouch = 1 - s.lift[i], ground = floorAt(x)
+    const gait = calm ? 0 : swing * (i ? -1 : 1)
+    const foot = ground - Math.abs(gait) * 4
+    const head = foot - height + crouch * 36 + (bump && !calm ? Math.sin(age * 27) * 4 : 0)
+    return {
+      x, foot, head, ground, height, crouch, lean: -.055 * crouch - s.sway * .04,
+      swing: gait * .27, handX: x + height * .17, handY: head + height * .44
+    }
+  })
+  for (const pose of poses) shadow(c, pose.x, pose.ground + 2, 30, 5)
+  drawLoad(c, poses[0], poses[1], calm ? 0 : s.sway)
+  poses.forEach((pose, i) => drawBearer(c, pose, i, Math.sin(wave) * (i ? -1 : 1) > 0))
+  if (!calm && (bump || Math.abs(swing) > .62)) {
+    c.fillStyle = bump ? '#ffce91c9' : '#e8c8a467'
+    for (const pose of poses) {
+      for (let i = 0; i < 5; i++) c.fillRect(pose.x - 23 - i * 4 + (bump ? -age * 45 : 0), pose.ground - 4 - ((i * 13) % 8), 3, 2)
+    }
+  }
+  for (const meter of [8, 19, 34, 43]) {
+    const x = worldX(meter) + 24
+    if (x > -72 && x < w + 72) sprite(c, 'shrubs', x, h + 13, 45)
+  }
+  poses.forEach((pose, i) => playerTag(c, pose, i, i === seat))
   c.restore()
 }

@@ -1,43 +1,53 @@
-export const routeLength = 100
-export const syncWindow = 0.85
-export const perfectWindow = 0.26
-export const strideTime = 0.58
 export const carryRoles = ['后杠', '前杠']
-export const carryScenes = [
-  { at: 0, name: '松灯小径', art: 'grove' },
-  { at: 32, name: '月牙石桥', art: 'bridge' },
-  { at: 68, name: '晨钟庭院', art: 'court' }
-]
+export const carryTopSpeed = 5.2
 
 const obstacles = {
-  stones: { name: '苔石坎', high: [true, true] },
-  arch: { name: '低拱门', high: [false, false] },
-  rise: { name: '上桥坡', high: [false, true] },
-  fall: { name: '下桥坡', high: [true, false] }
+  stones: { art: 'stones', name: '苔石坎', lift: [1, 1] },
+  arch: { art: 'arch', name: '低拱门', lift: [0, 0] },
+  rise: { art: 'rise', name: '上桥坡', lift: [1, 0] },
+  fall: { art: 'rise', name: '下桥坡', lift: [0, 1] },
+  steps: { art: 'stones', name: '碎石台阶', lift: [1, 1], speed: 2.55 }
 }
 
-const routes = [
-  [[12, 'stones'], [24, 'arch'], [41, 'rise'], [57, 'fall'], [74, 'arch'], [85, 'stones'], [94, 'rise']],
-  [[13, 'arch'], [25, 'stones'], [40, 'rise'], [51, 'arch'], [61, 'fall'], [79, 'stones'], [92, 'fall']]
-].map(route => route.map(([at, type]) => ({ at, type, ...obstacles[type] })))
+export const carryLevels = [
+  { name: '松灯小径', art: 'grove', length: 33, checkpoint: 17,
+    gates: [[10, 'stones'], [24, 'arch']], terrain: [[0, 0], [33, 0]] },
+  { name: '月牙石桥', art: 'bridge', length: 44, checkpoint: 21,
+    gates: [[11, 'rise'], [24, 'arch'], [33, 'fall']], terrain: [[0, 0], [6, 0], [17, 1.45], [26, 1.45], [37, 0], [44, 0]] },
+  { name: '晨钟庭院', art: 'court', length: 46, checkpoint: 23,
+    gates: [[11, 'steps'], [20, 'arch'], [30, 'steps']], landing: true,
+    terrain: [[0,0], [8,0], [11,.38], [13,.38], [16,0], [27,0], [30,.53], [32,.53], [35,0], [46,0]] }
+].map(level => ({
+  ...level, gates: level.gates.map(([at, type]) => ({ ...obstacles[type], at, type }))
+}))
 
-export function carryRoad(s) {
-  return routes[s.route]
+const idleHeight = .44
+const bound = (value, min, max) => Math.max(min, Math.min(max, value))
+const approach = (value, target, amount) => value + bound(target - value, -amount, amount)
+
+export function carryLevel(s) {
+  return carryLevels[s.level]
 }
 
-export function carrySceneIndex(distance) {
-  return carryScenes.findLastIndex(scene => distance >= scene.at)
+export function carryGround(s, meter) {
+  const points = carryLevel(s).terrain
+  const right = points.findIndex(([at]) => at > meter)
+  if (right === 0) return points[0][1]
+  if (right < 0) return points.at(-1)[1]
+  const [start, bottom] = points[right - 1], [end, top] = points[right]
+  const t = (meter - start) / (end - start)
+  return bottom + (top - bottom) * t * t * (3 - 2 * t)
 }
 
-export function createCarry(variation, previous) {
+export function createCarry(previous) {
   const retry = previous?.result === 'failed'
+  const level = retry ? previous.level : previous ? (previous.level + 1) % carryLevels.length : 0
   const checkpoint = retry ? previous.checkpoint : 0
-  const route = previous ? (previous.route + (retry ? 0 : 1)) % routes.length : variation % routes.length
   return {
-    route, checkpoint, distance: checkpoint, next: routes[route].filter(gate => gate.at <= checkpoint).length,
-    hearts: 3, high: [false, false], lift: [0, 0], steps: [-1, -1], motion: null, recoverUntil: 0,
-    stride: 0, streak: 0, bestStreak: 0, lastLanding: -2,
-    cue: checkpoint ? 'retry' : 'start', cueAt: 0
+    level, checkpoint, distance: checkpoint, next: carryLevels[level].gates.filter(gate => gate.at < checkpoint).length,
+    hearts: 3, throttle: [0, 0], driveAt: [-1, -1], lift: [idleHeight, idleHeight], height: [idleHeight, idleHeight],
+    speed: 0, stride: 0, sway: 0, settled: 0, strain: 0, blocked: false, contact: -1,
+    recoverUntil: 0, cue: checkpoint ? 'retry' : 'start', cueAt: 0, stableTime: 0, movingTime: 0
   }
 }
 
@@ -48,84 +58,108 @@ function report(s, cue, message) {
   s.event++
 }
 
-export function clearCarrySteps(s) {
-  s.steps[0] = -1
-  s.steps[1] = -1
-}
-
-export function strideFraction(s, time = s.t) {
-  return s.motion ? Math.min(1, Math.max(0, (time - s.motion.start) / strideTime)) : 0
-}
-
-export function carryDistance(s, time = s.t) {
-  if (!s.motion) return s.distance
-  const u = strideFraction(s, time)
-  return s.motion.from + (s.motion.to - s.motion.from) * u * u * (3 - 2 * u)
+export function stopCarry(s) {
+  s.throttle.fill(0)
+  s.driveAt.fill(-1)
+  s.speed = 0
+  s.sway = 0
 }
 
 export function carryInput(s, seat, input) {
-  if (input.type === 'lift') {
-    if (s.motion?.crossing || typeof input.high !== 'boolean' || input.high === s.high[seat]) return false
-    s.high[seat] = input.high
+  if (!Number.isFinite(input.value)) return false
+  if (input.type === 'drive') {
+    s.throttle[seat] = bound(input.value, -1, 1)
+    s.driveAt[seat] = s.t
     return true
   }
-  if (input.type !== 'step' || s.motion || s.t < s.recoverUntil || s.steps[seat] >= 0) return false
-  const other = s.steps[1 - seat]
-  s.steps[seat] = s.t
-  if (other < 0) return true
-  const perfect = s.t - other <= perfectWindow
-  clearCarrySteps(s)
-  const target = Math.min(routeLength, s.distance + (perfect ? 4 : 3))
-  const gate = carryRoad(s)[s.next]
-  const crossing = Boolean(gate && target >= gate.at)
-  if (crossing && gate.high.some((height, i) => height !== s.high[i])) {
-    const correction = carryRoles.flatMap((role, i) => gate.high[i] === s.high[i] ? [] : [role + (gate.high[i] ? '抬高' : '放低')])
-    s.hearts--
-    s.streak = 0
-    s.recoverUntil = s.t + 1
-    if (!s.hearts) s.result = 'failed'
-    report(s, 'bump', '碰到' + gate.name + '了，' + correction.join('、'))
+  if (input.type === 'height') {
+    s.height[seat] = bound(input.value, 0, 1)
     return true
   }
-  s.stride++
-  s.streak = perfect ? s.streak + 1 : 0
-  s.bestStreak = Math.max(s.streak, s.bestStreak)
-  s.motion = { from: s.distance, to: target, start: s.t, crossing, perfect }
-  if (s.hearts < 3 && s.streak && s.streak % 4 === 0) {
-    s.hearts++
-    report(s, 'relit', '连续四次合拍，补亮一盏灯')
-  } else {
-    report(s, perfect ? 'perfect' : 'pair', perfect ? '默契合拍' : '合步前进')
+  return false
+}
+
+export function carryPoseReady(s, gate, seat) {
+  return !gate || (gate.lift[seat] ? s.lift[seat] >= .67 : s.lift[seat] <= .34)
+}
+
+function touchObstacle(s, gate, drive) {
+  s.blocked = true
+  if (s.contact !== s.next) {
+    s.contact = s.next
+    if (s.speed > 1.65) {
+      s.hearts--
+      s.recoverUntil = s.t + .52
+      s.sway = .9
+      if (!s.hearts) s.result = 'failed'
+      report(s, 'bump', '撞到' + gate.name + '，熄灭一盏灯')
+    } else {
+      report(s, 'block', drive > (gate.speed ?? carryTopSpeed) ? '推杆轻一点，慢慢过' : '调整两端高度再过')
+    }
   }
-  return true
+  s.speed = 0
+}
+
+function finishCarry(s) {
+  s.speed = 0
+  s.result = 'team'
+  report(s, 'finish', carryLevel(s).landing ? '棺木已安放，晨钟响起' : '平稳抵达，路灯已点亮')
 }
 
 export function tickCarry(s, dt) {
   for (let i = 0; i < 2; i++) {
-    const change = Number(s.high[i]) - s.lift[i]
-    s.lift[i] += Math.sign(change) * Math.min(Math.abs(change), dt * 4.8)
+    s.lift[i] = approach(s.lift[i], s.height[i], dt * 3.7)
+    if (s.t - s.driveAt[i] > .62) s.throttle[i] = 0
   }
-  if (s.steps.some(step => step >= 0 && s.t - step > syncWindow)) {
-    clearCarrySteps(s)
-    s.streak = 0
-    report(s, 'late', '错过这一步，再一起迈步')
+  const level = carryLevel(s)
+  const [rear, front] = s.throttle
+  const pace = Math.sign(rear) === Math.sign(front) ? Math.sign(rear) * Math.min(Math.abs(rear), Math.abs(front)) : 0
+  const desired = pace * (pace < 0 ? 2.8 : carryTopSpeed)
+  s.strain = approach(s.strain, Math.min(1, Math.abs(rear - front)), dt * 3.8)
+  const swaying = (rear - front) * .22 + Math.sign(s.speed) * Math.abs(s.speed) * .012
+  s.sway = approach(s.sway, swaying, (s.t < s.recoverUntil ? 1.6 : 3.1) * dt)
+  if (s.t < s.recoverUntil) return
+
+  const accelerating = Math.sign(desired) === Math.sign(s.speed) && Math.abs(desired) > Math.abs(s.speed) || s.speed === 0
+  s.speed = approach(s.speed, desired, dt * (accelerating ? 10 : 18))
+  let next = bound(s.distance + s.speed * dt, 0, level.length)
+  s.blocked = false
+  const gate = level.gates[s.next]
+  if (gate) {
+    const entrance = gate.at - .65
+    if (next < entrance - .48) s.contact = -1
+    if (s.speed > 0 && next >= entrance) {
+      const safeSpeed = !gate.speed || Math.abs(s.speed) <= gate.speed
+      if (!safeSpeed || !carryPoseReady(s, gate, 0) || !carryPoseReady(s, gate, 1)) {
+        touchObstacle(s, gate, desired)
+        next = Math.max(s.distance, entrance - .02)
+      } else {
+        if (next >= gate.at + 1.35) {
+          s.next++
+          s.contact = -1
+          report(s, 'clear', '稳稳通过' + gate.name)
+        }
+      }
+    }
   }
-  if (!s.motion) return
-  s.distance = carryDistance(s)
-  if (strideFraction(s) < 1) return
-  const motion = s.motion
-  s.distance = motion.to
-  s.lastLanding = s.t
-  s.motion = null
-  const cleared = motion.crossing ? carryRoad(s)[s.next++] : null
-  const scene = carryScenes[carrySceneIndex(s.distance)]
-  if (s.distance >= routeLength) {
-    s.result = 'team'
-    report(s, 'finish', '晨钟响了，护送抵达')
-  } else if (scene.at > s.checkpoint) {
-    s.checkpoint = scene.at
-    report(s, 'checkpoint', scene.name + '的路灯已点亮')
-  } else if (cleared) {
-    report(s, 'clear', '平稳通过' + cleared.name)
+  const moved = next - s.distance
+  s.distance = next
+  s.stride += moved
+  if (Math.abs(moved) > .002) {
+    s.movingTime += dt
+    if (s.strain < .24) s.stableTime += dt
   }
+  if (s.checkpoint < level.checkpoint && s.distance >= level.checkpoint) {
+    s.checkpoint = level.checkpoint
+    report(s, 'checkpoint', '中途路灯已点亮')
+  }
+  if (s.distance < level.length) {
+    s.settled = 0
+    return
+  }
+  if (!level.landing) { finishCarry(s); return }
+  if (s.speed > 0) s.speed = 0
+  const stable = Math.abs(rear) < .1 && Math.abs(front) < .1 && s.lift.every(height => height < .34)
+  s.settled = stable ? Math.min(1, s.settled + dt / .85) : 0
+  if (s.settled >= 1) finishCarry(s)
 }

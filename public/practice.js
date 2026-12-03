@@ -1,6 +1,6 @@
 import { applyInput, clamp, pockets } from './engine.js'
 import { patterns } from './games.js'
-import { carryRoad } from './carry.js'
+import { carryLevel } from './carry.js'
 
 export function practicePartner(s, bot) {
   if (s.t < bot.next || s.result !== null) return
@@ -40,8 +40,10 @@ export function practicePartner(s, bot) {
     if (i >= 0) applyInput(s, 1, { type: 'bead', index: i, color: target[i] })
     bot.next = s.t + 0.8
   } else if (s.id === 'carry') {
-    const gate = carryRoad(s)[s.next]
-    if (gate && gate.at - s.distance <= 10) applyInput(s, 1, { type: 'lift', high: gate.high[1] })
-    if (s.steps[0] >= 0 && s.t - s.steps[0] >= 0.13) applyInput(s, 1, { type: 'step' })
+    const level = carryLevel(s)
+    const gate = level.gates[s.next]
+    const lift = gate && gate.at - s.distance < 8 ? gate.lift[1] : s.distance > level.length - 2 && level.landing ? 0 : .44
+    applyInput(s, 1, { type: 'height', value: lift })
+    applyInput(s, 1, { type: 'drive', value: s.throttle[0] })
   }
 }

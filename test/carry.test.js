@@ -1,139 +1,136 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { applyInput, createGame, tick } from '../public/engine.js'
-import { carryDistance, carryRoad, strideTime, syncWindow } from '../public/carry.js'
+import { carryGround, carryLevel, carryPoseReady } from '../public/carry.js'
 import { practicePartner } from '../public/practice.js'
 
-const step = (s, seat) => applyInput(s, seat, { type: 'step' })
-const lift = (s, seat, high) => applyInput(s, seat, { type: 'lift', high })
-const land = s => tick(s, strideTime + .001)
+const drive = (s, seat, value) => applyInput(s, seat, { type: 'drive', value })
+const height = (s, seat, value) => applyInput(s, seat, { type: 'height', value })
+const dt = 1 / 60
 
-function pair(s, delay = 0) {
-  assert.equal(step(s, 0), true)
-  if (delay) tick(s, delay)
-  assert.equal(step(s, 1), true)
-}
-
-function prepare(s) {
-  const gate = carryRoad(s)[s.next]
-  if (gate) gate.high.forEach((height, i) => lift(s, i, height))
-}
-
-function travel(s, to) {
-  for (let n = 0; n < 40 && s.distance < to; n++) {
-    prepare(s)
-    pair(s)
-    land(s)
+function advance(s, frames, rear, front) {
+  for (let i = 0; i < frames && s.result === null; i++) {
+    if (rear !== undefined) drive(s, 0, rear)
+    if (front !== undefined) drive(s, 1, front)
+    tick(s, dt)
   }
-  assert.equal(s.distance, to)
 }
 
-test('各自出步，重复按键不会延长接步窗口，错拍能重来', () => {
-  const s = createGame('carry')
-  assert.equal(step(s, 1), true)
-  tick(s, .6)
-  assert.equal(step(s, 1), false)
-  tick(s, syncWindow - .6 + .01)
-  assert.equal(s.cue, 'late')
-  assert.deepEqual(s.steps, [-1, -1])
+function nextLevel(s) {
+  assert.equal(s.result, 'team')
+  return createGame('carry', 0, s)
+}
+
+function complete(s) {
+  const level = carryLevel(s)
+  for (let i = 0; i < 2600 && s.result === null; i++) {
+    const gate = level.gates[s.next]
+    const close = gate && gate.at - s.distance < 7
+    if (close) gate.lift.forEach((lift, seat) => height(s, seat, lift))
+    const settle = level.landing && s.distance >= level.length
+    if (settle) [0, 1].forEach(seat => height(s, seat, 0))
+    const pace = settle ? 0 : close && gate.speed ? .43 : .83
+    advance(s, 1, pace, pace)
+  }
+  assert.equal(s.result, 'team')
   assert.equal(s.hearts, 3)
+  assert.equal(s.next, level.gates.length)
+}
+
+test('抬棺两端一起推才会走，最慢的一端控制步速，松开或超时后刹停', () => {
+  const s = createGame('carry')
+  advance(s, 30, 1, 0)
   assert.equal(s.distance, 0)
-  pair(s, .5)
-  assert.equal(s.motion.to, 3)
-  assert.equal(s.streak, 0)
-  land(s)
-  assert.equal(s.distance, 3)
+  assert.ok(s.strain > .8)
+  advance(s, 48, 1, .4)
+  assert.ok(s.speed > 1.8 && s.speed < 2.2)
+  assert.ok(s.distance > 1.2 && s.distance < 1.7)
+  const before = s.distance
+  advance(s, 30, 1, 0)
+  assert.equal(s.speed, 0)
+  assert.ok(s.distance - before < .2)
+  advance(s, 45, -.5, -.5)
+  assert.ok(s.distance < before)
+  advance(s, 100)
+  assert.equal(s.speed, 0)
+  assert.deepEqual(s.throttle, [0, 0])
 })
 
-test('合拍向前走四米，途中平滑移动，不能重复起步', () => {
+test('两端实际高度平滑变化，重撞一次只熄一盏，慢推时可贴停', () => {
   const s = createGame('carry')
-  pair(s, .2)
-  assert.equal(s.motion.perfect, true)
-  assert.equal(s.distance, 0)
-  assert.ok(Math.abs(carryDistance(s, s.t + strideTime / 2) - 2) < .001)
-  tick(s, strideTime / 2)
-  assert.ok(Math.abs(s.distance - 2) < .001)
-  assert.equal(step(s, 0), false)
-  land(s)
-  assert.equal(s.distance, 4)
-  assert.equal(s.motion, null)
-})
-
-test('上桥时前高后低，下桥时前低后高，护送灯可补回', () => {
-  const s = createGame('carry')
-  travel(s, 40)
-  const gate = carryRoad(s)[s.next]
-  assert.deepEqual(gate.high, [false, true])
-  lift(s, 0, true)
-  lift(s, 1, false)
-  pair(s)
-  assert.equal(s.distance, 40)
+  const gate = carryLevel(s).gates[0]
+  height(s, 0, 1)
+  assert.equal(carryPoseReady(s, gate, 0), false)
+  advance(s, 16)
+  assert.equal(carryPoseReady(s, gate, 0), true)
+  advance(s, 130, 1, 1)
+  assert.equal(s.cue, 'bump')
   assert.equal(s.hearts, 2)
-  assert.match(s.message, /后杠放低、前杠抬高/)
-  assert.equal(step(s, 1), false)
-  tick(s, 1.01)
-  prepare(s)
-  pair(s)
-  assert.equal(lift(s, 0, true), false)
-  land(s)
-  assert.match(s.message, /通过上桥坡/)
-  travel(s, 56)
-  assert.equal(s.hearts, 3)
-  assert.equal(s.cue, 'relit')
-  assert.deepEqual(carryRoad(s)[s.next].high, [true, false])
-  prepare(s)
-  assert.deepEqual(s.high, [true, false])
-  pair(s)
-  land(s)
-  assert.match(s.message, /通过下桥坡/)
+  assert.ok(s.distance < gate.at)
+  advance(s, 120, 1, 1)
+  assert.equal(s.hearts, 2)
+  height(s, 1, 1)
+  advance(s, 85, .4, .4)
+  assert.equal(s.next, 1)
+  const careful = createGame('carry')
+  advance(careful, 630, .27, .27)
+  assert.equal(careful.cue, 'block')
+  assert.equal(careful.hearts, 3)
 })
 
-test('安全落脚后点亮路灯，失败续走同条路线，成功再走换路线', () => {
+test('三关依次推进，桥坡脚下有高低差，钟台要停下放低', () => {
+  const grove = createGame('carry')
+  complete(grove)
+  const bridge = nextLevel(grove)
+  assert.equal(bridge.level, 1)
+  assert.ok(carryGround(bridge, 14) > carryGround(bridge, 8))
+  assert.deepEqual(carryLevel(bridge).gates.map(gate => gate.lift), [[1,0],[0,0],[0,1]])
+  complete(bridge)
+  const court = nextLevel(bridge)
+  assert.equal(court.level, 2)
+  assert.ok(carryLevel(court).gates.some(gate => gate.speed))
+  court.distance = carryLevel(court).length - .2
+  court.checkpoint = carryLevel(court).checkpoint
+  court.next = carryLevel(court).gates.length
+  advance(court, 100, .4, .4)
+  assert.equal(court.result, null)
+  assert.equal(court.settled, 0)
+  advance(court, 100, 0, 0)
+  assert.equal(court.result, null)
+  height(court, 0, 0)
+  height(court, 1, 0)
+  advance(court, 80, 0, 0)
+  assert.equal(court.result, 'team')
+  assert.equal(nextLevel(court).level, 0)
+})
+
+test('失败保留本关路灯，练习搭档能跟着慢走并独立调整前杠', () => {
   const s = createGame('carry')
-  travel(s, 28)
-  pair(s)
-  tick(s, strideTime / 2)
-  assert.equal(s.checkpoint, 0)
-  land(s)
-  assert.equal(s.checkpoint, 32)
-  travel(s, 72)
-  lift(s, 0, true)
-  for (let i = 0; i < 3; i++) {
-    pair(s)
-    tick(s, 1.01)
+  const bot = { next: 0 }
+  for (let i = 0; i < 2200 && s.result === null; i++) {
+    const gate = carryLevel(s).gates[s.next]
+    if (gate && gate.at - s.distance < 6) height(s, 0, gate.lift[0])
+    drive(s, 0, .5)
+    practicePartner(s, bot)
+    tick(s, dt)
   }
-  assert.equal(s.result, 'failed')
-  assert.equal(s.checkpoint, 68)
-  assert.equal(step(s, 0), false)
-  const resumed = createGame('carry', 1, s)
-  assert.equal(resumed.route, s.route)
-  assert.equal(resumed.checkpoint, 68)
-  assert.equal(resumed.distance, 68)
-  assert.equal(resumed.hearts, 3)
-  assert.equal(carryRoad(resumed)[resumed.next].at, 74)
-  assert.deepEqual(resumed.steps, [-1, -1])
-  travel(resumed, 100)
-  assert.equal(resumed.result, 'team')
-  assert.equal(resumed.next, 7)
-  const another = createGame('carry', 2, resumed)
-  assert.notEqual(another.route, resumed.route)
-  assert.equal(another.distance, 0)
-  travel(another, 100)
-  assert.equal(another.result, 'team')
-})
-
-test('练习搭档按自己的方向抬杠，能陪玩家走完两条路线', () => {
-  for (const route of [0, 1]) {
-    const s = createGame('carry', route), bot = { next: 0 }
-    for (let i = 0; i < 3600 && s.result === null; i++) {
-      const gate = carryRoad(s)[s.next]
-      if (gate && gate.at - s.distance <= 9) lift(s, 0, gate.high[0])
-      if (!s.motion && s.steps[0] < 0) step(s, 0)
-      practicePartner(s, bot)
-      tick(s, 1 / 60)
-    }
-    assert.equal(s.result, 'team')
-    assert.equal(s.hearts, 3)
-    assert.equal(s.bestStreak, 25)
+  assert.equal(s.result, 'team')
+  const bridge = nextLevel(s)
+  const level = carryLevel(bridge)
+  height(bridge, 0, 1)
+  height(bridge, 1, 0)
+  for (let i = 0; i < 400 && bridge.distance < 21.1; i++) advance(bridge, 1, 1, 1)
+  assert.equal(bridge.checkpoint, level.checkpoint)
+  advance(bridge, 125, 1, 1)
+  for (let i = 0; i < 2; i++) {
+    advance(bridge, 60, 0, 0)
+    advance(bridge, 36, -1, -1)
+    advance(bridge, 84, 1, 1)
   }
+  assert.equal(bridge.result, 'failed')
+  const retry = createGame('carry', 3, bridge)
+  assert.equal(retry.level, 1)
+  assert.equal(retry.distance, level.checkpoint)
+  assert.equal(retry.hearts, 3)
+  assert.equal(retry.next, 1)
 })

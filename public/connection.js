@@ -75,7 +75,7 @@ export class RoomConnection {
   send(event) {
     if(!this.active||!this.connected)return
     const last=this.queue.at(-1)
-    if(last&&['target','keys','aim'].includes(event.type)&&last.type===event.type)this.queue.pop()
+    if(last&&['target','keys','aim','drive','height','walk','view'].includes(event.type)&&last.type===event.type)this.queue.pop()
     if(this.queue.length>=128)return
     this.queue.push({...event,seq:++this.seq})
     this.schedule()

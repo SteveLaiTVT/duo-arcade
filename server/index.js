@@ -6,7 +6,8 @@ import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createGame, applyInput, tick } from '../public/engine.js'
 import { gameById } from '../public/games.js'
-import { clearCarrySteps } from '../public/carry.js'
+import { stopCarry } from '../public/carry.js'
+import { huntView, stopHunt } from '../public/hunt.js'
 
 const publicRoot = fileURLToPath(new URL('../public/', import.meta.url))
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -37,20 +38,19 @@ async function readBody(req) {
   } catch { throw problem(400, '请求内容无效') }
 }
 
-function snapshot(room) {
+function snapshot(room, seat) {
   return {
     type: 'state', code: room.code, game: room.game, phase: room.phase, round: room.round,
     players: room.players.map(p => ({ joined: Boolean(p), online: Boolean(p?.stream), vote: Boolean(p?.vote), ack: p?.ack || 0 })),
-    state: room.state
+    state: room.game === 'hunt' ? huntView(room.state, seat) : room.state
   }
 }
 
 function broadcast(room) {
-  const message = JSON.stringify(snapshot(room)) + '\n'
-  for (const player of room.players) {
+  for (const [i, player] of room.players.entries()) {
     if (!player?.stream || player.stream.destroyed) continue
     if (player.stream.writableLength > 512 * 1024) player.stream.destroy()
-    else if (player.stream.writableLength < 64 * 1024) player.stream.write(message)
+    else if (player.stream.writableLength < 64 * 1024) player.stream.write(JSON.stringify(snapshot(room, i)) + '\n')
   }
   room.dirty = false
   room.lastSent = Date.now()
@@ -119,7 +119,8 @@ export function makeArcade({ password = '', reconnectMs = 90000 } = {}) {
       player.offlineAt = Date.now()
       const piece = (room.state.pads || room.state.tops)?.[i]
       if (piece) Object.assign(piece, { keys: true, dx: 0, dy: 0, tx: piece.x, ty: piece.y })
-      if (room.state.id === 'carry') clearCarrySteps(room.state)
+      if (room.game === 'carry') stopCarry(room.state)
+      if (room.game === 'hunt') stopHunt(room.state)
       adjustPhase(room)
       broadcast(room)
     })
@@ -216,7 +217,7 @@ export function makeArcade({ password = '', reconnectMs = 90000 } = {}) {
         if (room.state.result !== null) adjustPhase(room)
       }
       const active = room.phase === 'playing'
-      const continuous = active && ['hockey','tops','carry'].includes(room.game) || active && room.game === 'pool' && room.state.moving
+      const continuous = active && ['hockey','tops','carry','hunt'].includes(room.game) || active && room.game === 'pool' && room.state.moving
       const interval = continuous || room.dirty ? 45 : 5000
       if (time - room.lastSent >= interval) broadcast(room)
     }

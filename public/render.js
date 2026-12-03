@@ -1,6 +1,7 @@
 import { board, H, pockets, W } from './engine.js'
 import { beadColors, patterns } from './games.js'
 import { drawCarry } from './carry-scene.js'
+import { drawHunt } from './hunt-scene.js'
 
 const tau = Math.PI * 2
 const blue = '#80e1ff', pink = '#ff8dbb'
@@ -116,8 +117,12 @@ function tops(c,s) {
 }
 export function canvasLayout(canvas,id) {
   if (id === 'carry') {
-    const mobile = matchMedia('(max-width:550px)').matches
-    return mobile ? {width:540,height:380,mobile} : {width:800,height:394,mobile}
+    const rect=canvas.getBoundingClientRect(),mobile=rect.width<440,height=mobile?365:390
+    return {width:Math.max(1,Math.round(height*rect.width/Math.max(1,rect.height))),height,mobile}
+  }
+  if (id === 'hunt') {
+    const rect = canvas.getBoundingClientRect(), width = 416
+    return { width, height: Math.max(1, Math.round(width * rect.height / Math.max(1, rect.width))) }
   }
   const mobile = id==='beads' && matchMedia('(max-width:550px)').matches
   return mobile ? { width:500, height:570, board:{x:52,y:150,cell:33}, ref:{x:30,y:15,cell:9}, mobile:true }
@@ -166,5 +171,6 @@ export function draw(canvas,s,seat,ui={}) {
   else if(s.id==='pool')pool(c,s,seat,ui)
   else if(s.id==='tops')tops(c,s)
   else if(s.id==='beads')beads(c,s,l)
-  else drawCarry(c,s,l,seat)
+  else if(s.id==='carry')drawCarry(c,s,l,seat)
+  else if(s.id==='hunt')drawHunt(c,s,l,seat)
 }
