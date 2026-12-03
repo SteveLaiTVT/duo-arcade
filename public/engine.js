@@ -41,7 +41,18 @@ export function createGame(id, variation = 0, previous = null) {
     Object.assign(s, { turn: variation % 2, moving: false, aim: 0, pocketed: 0, shots: 0 })
   }
   if (id === 'tops') resetTops(s)
-  if (id === 'beads') Object.assign(s, { pattern: variation % patterns.length, cells: Array(144).fill(0), correct: 0, marks: [-1, -1], placed: [0, 0] })
+  if (id === 'beads') Object.assign(s, {
+    pattern: variation % patterns.length,
+    gridSize: 12,
+    customPalette: null,
+    customTarget: null,
+    cells: Array(144).fill(0),
+    correct: 0,
+    totalTarget: patterns[variation % patterns.length].cells.filter(Boolean).length,
+    marks: [-1, -1],
+    placed: [0, 0],
+    react: null
+  })
   if (id === 'carry') Object.assign(s, createCarry(previous))
   if (id === 'hunt') Object.assign(s, createHunt(variation, previous))
   return s
@@ -82,15 +93,56 @@ function steerDirection(p) {
 }
 
 function beadInput(s, seat, e) {
-  if (e.type !== 'bead' || !Number.isInteger(e.index) || e.index < 0 || e.index >= 144 || !Number.isInteger(e.color) || e.color < 0 || e.color > 6) return false
-  const target = patterns[s.pattern].cells, i = e.index
+  if (e.type === 'beadReact' && typeof e.emoji === 'string' && e.emoji.length <= 8) {
+    s.react = { seat, emoji: e.emoji, at: s.t }
+    announce(s, 'P' + (seat + 1) + ' ' + e.emoji)
+    return true
+  }
+  if (e.type === 'customPattern' && Number.isInteger(e.size) && e.size >= 8 && e.size <= 24
+      && Array.isArray(e.palette) && e.palette.length >= 2 && e.palette.length <= 24
+      && Array.isArray(e.target) && e.target.length === e.size * e.size) {
+    const count = e.size * e.size
+    const cleanTarget = e.target.map(v => (Number.isInteger(v) && v >= 0 && v < e.palette.length) ? v : 0)
+    const cleanPalette = e.palette.map(c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c : '#283047')
+    s.gridSize = e.size
+    s.customPalette = cleanPalette
+    s.customTarget = cleanTarget
+    s.cells = Array(count).fill(0)
+    s.correct = 0
+    s.totalTarget = cleanTarget.filter(Boolean).length
+    s.marks = [-1, -1]
+    s.placed = [0, 0]
+    s.result = null
+    announce(s, 'P' + (seat + 1) + ' 上传了新像素图样')
+    return true
+  }
+  const target = s.customTarget || patterns[s.pattern].cells
+  const maxColor = s.customPalette ? s.customPalette.length - 1 : 6
+  const total = s.totalTarget || target.filter(Boolean).length
+  if (e.type === 'beadFill' && Array.isArray(e.indices) && Number.isInteger(e.color) && e.color >= 0 && e.color <= maxColor) {
+    let changed = false
+    for (const i of e.indices) {
+      if (!Number.isInteger(i) || i < 0 || i >= target.length) continue
+      if (!target[i] || s.cells[i] === e.color) continue
+      if (s.cells[i] === target[i]) s.correct--
+      s.cells[i] = e.color
+      s.marks[seat] = i
+      s.placed[seat]++
+      if (e.color === target[i]) s.correct++
+      changed = true
+    }
+    if (changed && total > 0 && s.correct === total) s.result = 'team'
+    return changed
+  }
+  if (e.type !== 'bead' || !Number.isInteger(e.index) || e.index < 0 || e.index >= target.length || !Number.isInteger(e.color) || e.color < 0 || e.color > maxColor) return false
+  const i = e.index
   if (!target[i] || s.cells[i] === e.color) return false
   if (s.cells[i] === target[i]) s.correct--
   s.cells[i] = e.color
   s.marks[seat] = i
   s.placed[seat]++
   if (e.color === target[i]) s.correct++
-  if (s.correct === target.filter(Boolean).length) s.result = 'team'
+  if (total > 0 && s.correct === total) s.result = 'team'
   return true
 }
 

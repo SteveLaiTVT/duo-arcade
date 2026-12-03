@@ -28,7 +28,7 @@ async function readBody(req) {
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 8192) throw problem(413, '操作太多，请稍后重试')
+    if (size > 32768) throw problem(413, '操作太多，请稍后重试')
     chunks.push(chunk)
   }
   try {
