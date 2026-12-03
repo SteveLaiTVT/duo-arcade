@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyInput, createGame, obstacles, tick } from '../public/engine.js'
+import { applyInput, createGame, tick } from '../public/engine.js'
 import { patterns } from '../public/games.js'
 import { practicePartner } from '../public/practice.js'
 
@@ -69,27 +69,7 @@ test('拼豆支持双方共同拼、覆盖和取下，不计空白格',()=>{
   assert.notEqual(createGame('beads',1).pattern,s.pattern)
 })
 
-test('抬棺需同步迈步并按障碍调整两端高度，包含成功与失败',()=>{
-  const s=createGame('carry')
-  applyInput(s,0,{type:'step'});advance(s,.9);applyInput(s,1,{type:'step'})
-  assert.equal(s.distance,0)
-  advance(s,1)
-  while(s.result===null){
-    const high=obstacles[s.next]?.high??false
-    for(let p=0;p<2;p++){applyInput(s,p,{type:'lift',high});applyInput(s,p,{type:'step'})}
-    advance(s,.3)
-  }
-  assert.equal(s.result,'team');assert.equal(s.distance,100);assert.equal(s.hearts,3)
-  const f=createGame('carry');f.distance=16
-  for(let i=0;i<3;i++){applyInput(f,0,{type:'step'});applyInput(f,1,{type:'step'});advance(f,.3)}
-  assert.equal(f.result,'failed');assert.equal(f.hearts,0)
-})
-
-test('练习搭档能配合迈步和拼豆',()=>{
-  const s=createGame('carry'),bot={next:0}
-  applyInput(s,0,{type:'step'})
-  for(let i=0;i<32;i++){tick(s,1/60);practicePartner(s,bot)}
-  assert.equal(s.distance,4)
+test('练习搭档会在玩家放豆后一起拼图',()=>{
   const b=createGame('beads'),target=patterns[b.pattern].cells,k=target.findIndex(Boolean)
   applyInput(b,0,{type:'bead',index:k,color:target[k]});practicePartner(b,{next:0})
   assert.equal(b.correct,2)

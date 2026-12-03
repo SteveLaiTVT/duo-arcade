@@ -6,6 +6,7 @@ import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createGame, applyInput, tick } from '../public/engine.js'
 import { gameById } from '../public/games.js'
+import { clearCarrySteps } from '../public/carry.js'
 
 const publicRoot = fileURLToPath(new URL('../public/', import.meta.url))
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -118,14 +119,14 @@ export function makeArcade({ password = '', reconnectMs = 90000 } = {}) {
       player.offlineAt = Date.now()
       const piece = (room.state.pads || room.state.tops)?.[i]
       if (piece) Object.assign(piece, { keys: true, dx: 0, dy: 0, tx: piece.x, ty: piece.y })
-      if (room.state.id === 'carry') room.state.steps = [-10, -10]
+      if (room.state.id === 'carry') clearCarrySteps(room.state)
       adjustPhase(room)
       broadcast(room)
     })
   }
   function restart(room) {
     room.round++
-    room.state = createGame(room.game, room.round - 1)
+    room.state = createGame(room.game, room.round - 1, room.state)
     for (const p of room.players) { p.vote = false; p.ack = 0 }
     adjustPhase(room)
   }

@@ -108,3 +108,27 @@ test('两端能看到气垫球、台球、陀螺和抬棺的对方操作',async 
     await post(path+'leave',{},p.token);a.stop();b.stop()
   }
 })
+
+test('抬棺断线时收回未配对的脚步，重连后两人重新出步', async t => {
+  const { post, open } = await host(t)
+  const p = (await post('/api/rooms', { game: 'carry' })).value
+  const path = '/api/rooms/' + p.code + '/'
+  const a = await open(p), q = (await post(path + 'join', {})).value
+  let b = await open(q)
+  await a.until(frame => frame.phase === 'playing')
+  const step = (player, seq) => post(path + 'input', { round: 1, events: [{ seq, type: 'step' }] }, player.token)
+  await step(p, 1)
+  await b.until(frame => frame.state.steps[0] >= 0)
+  b.stop()
+  const paused = await a.until(frame => frame.phase === 'paused')
+  assert.deepEqual(paused.state.steps, [-1, -1])
+  b = await open(q)
+  await b.until(frame => frame.phase === 'playing')
+  await step(q, 1)
+  const waiting = await a.until(frame => frame.state.steps[1] >= 0)
+  assert.equal(waiting.state.motion, null)
+  await step(p, 2)
+  await Promise.all([a, b].map(player => player.until(frame => frame.state.distance > 0 && frame.state.distance < 3)))
+  const landed = await Promise.all([a, b].map(player => player.until(frame => frame.state.distance >= 3 && !frame.state.motion)))
+  assert.equal(landed[0].state.distance, landed[1].state.distance)
+})

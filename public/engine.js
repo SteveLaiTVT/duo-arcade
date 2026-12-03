@@ -1,9 +1,9 @@
 import { gameById, patterns } from './games.js'
+import { carryInput, createCarry, tickCarry } from './carry.js'
 
 export const W = 800
 export const H = 440
 export const pockets = [[50, 52], [400, 47], [750, 52], [50, 388], [400, 393], [750, 388]]
-export const obstacles = [{ at: 20, high: true }, { at: 40, high: false }, { at: 60, high: true }, { at: 80, high: false }, { at: 92, high: true }]
 export const board = { x: 394, y: 43, cell: 29 }
 export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
 const finite = Number.isFinite
@@ -28,7 +28,7 @@ function resetTops(s) {
   s.bump = 0
 }
 
-export function createGame(id, variation = 0) {
+export function createGame(id, variation = 0, previous = null) {
   if (!Object.hasOwn(gameById, id)) throw new Error('未知游戏')
   const s = { id, t: 0, score: [0, 0], result: null, event: 0, message: '' }
   if (id === 'hockey') resetHockey(s, variation % 2 ? 1 : -1)
@@ -40,7 +40,7 @@ export function createGame(id, variation = 0) {
   }
   if (id === 'tops') resetTops(s)
   if (id === 'beads') Object.assign(s, { pattern: variation % patterns.length, cells: Array(144).fill(0), correct: 0, marks: [-1, -1], placed: [0, 0] })
-  if (id === 'carry') Object.assign(s, { distance: 0, hearts: 3, high: [false, false], steps: [-10, -10], lastTry: [-10, -10], next: 0, stride: 0, flash: 0 })
+  if (id === 'carry') Object.assign(s, createCarry(variation, previous))
   return s
 }
 
@@ -88,35 +88,6 @@ function beadInput(s, seat, e) {
   s.placed[seat]++
   if (e.color === target[i]) s.correct++
   if (s.correct === target.filter(Boolean).length) s.result = 'team'
-  return true
-}
-
-function carryInput(s, seat, e) {
-  if (e.type === 'lift') {
-    if (typeof e.high !== 'boolean') return false
-    s.high[seat] = e.high
-    return true
-  }
-  if (e.type !== 'step' || s.t - s.lastTry[seat] < 0.24) return false
-  s.steps[seat] = s.t
-  s.lastTry[seat] = s.t
-  if (s.t - s.steps[1 - seat] > 0.75) return true
-  s.steps = [-10, -10]
-  s.stride++
-  const gate = obstacles[s.next]
-  if (gate && s.distance + 4 >= gate.at) {
-    if (s.high.some(high => high !== gate.high)) {
-      s.hearts--
-      s.flash = 0.7
-      announce(s, gate.high ? '碰到石堆了，两人都要抬高' : '碰到拱门了，两人都要放低')
-      if (!s.hearts) s.result = 'failed'
-      return true
-    }
-    s.next++
-  }
-  s.distance = Math.min(100, s.distance + 4)
-  announce(s, '步调一致！')
-  if (s.distance === 100) s.result = 'team'
   return true
 }
 
@@ -316,5 +287,5 @@ export function tick(s, dt) {
   if (s.id === 'hockey') hockey(s, dt)
   else if (s.id === 'pool') pool(s, dt)
   else if (s.id === 'tops') tops(s, dt)
-  else if (s.id === 'carry') s.flash = Math.max(0, s.flash - dt)
+  else if (s.id === 'carry') tickCarry(s, dt)
 }

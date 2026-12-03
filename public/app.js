@@ -1,7 +1,10 @@
 import { games, gameById, kindName, patterns, beadColors } from './games.js'
-import { createGame, applyInput, tick, clamp, obstacles } from './engine.js'
+import { createGame, applyInput, tick, clamp } from './engine.js'
 import { icon, installIcons, pixelWord } from './icons.js'
 import { draw, pointerPosition } from './render.js'
+import { carryDistance } from './carry.js'
+import { bindCarryHud, carryConsole, carryHeader, carryResult } from './carry-hud.js'
+import { preloadCarryArt } from './carry-scene.js'
 import { practicePartner } from './practice.js'
 import { request, RoomConnection } from './connection.js'
 
@@ -22,16 +25,27 @@ function getConfig(){
   return pendingConfig
 }
 getConfig()
-function beep(note=420, duration=.06) {
+function beep(note=420, duration=.06, delay=0) {
   if(!soundOn)return
   try{
     audioCtx ||= new (window.AudioContext||window.webkitAudioContext)()
     if(audioCtx.state==='suspended')audioCtx.resume().catch(()=>{})
-    const osc=audioCtx.createOscillator(),gain=audioCtx.createGain(),t=audioCtx.currentTime
+    const osc=audioCtx.createOscillator(),gain=audioCtx.createGain(),t=audioCtx.currentTime+delay
     osc.type='triangle';osc.frequency.setValueAtTime(note,t)
     gain.gain.setValueAtTime(.035,t);gain.gain.exponentialRampToValueAtTime(.0005,t+duration)
     osc.connect(gain);gain.connect(audioCtx.destination);osc.start(t);osc.stop(t+duration)
   }catch{}
+}
+function carrySound(cue) {
+  if (cue === 'perfect') { beep(392,.09); beep(587,.11,.075) }
+  if (cue === 'pair') beep(392,.12)
+  if (cue === 'bump') { beep(165,.14); beep(110,.2,.08) }
+  if (cue === 'late') beep(230,.09)
+  if (cue === 'clear') beep(659,.15)
+  if (['checkpoint','relit','finish'].includes(cue)) {
+    const notes = cue === 'finish' ? [392,494,587,784] : [494,587,740]
+    notes.forEach((note, i) => beep(note,.22,i*.12))
+  }
 }
 function soundButton(){
   const el=$('#sound'),label=soundOn?'关闭音效':'打开音效'
@@ -97,6 +111,7 @@ function showModal(kind,title,body,g=null,canClose=true){
 }
 function cmd(act,label,name='',style='secondary'){return '<button class="btn '+style+'" data-act="'+act+'">'+(name?icon(name):'')+label+'</button>'}
 function openGame(g){
+  if(g.id==='carry')preloadCarryArt()
   beep(440)
   const locked=config?.locked
   showModal('game',g.name,'<div class="modal-cover"><img src="/art/'+g.cover+'.webp" alt=""><span>'+g.en+'</span></div><p>'+g.intro+'</p><div class="status-line">'+kindName[g.kind]+' · '+g.goal+'</div>'+(locked?passwordField():'')+'<div class="form-error" role="alert"></div><div class="modal-actions">'+cmd('create','创建房间','people','primary')+cmd('practice','单人练习','pad')+'</div><button class="low-action" data-act="rules">查看玩法说明</button>',g)
@@ -157,6 +172,7 @@ async function copyText(text,button){
 function invitation(code){const u=new URL(location.href);u.search='';u.hash='';u.searchParams.set('room',code);return u.toString()}
 function clearInvite(){const u=new URL(location.href);if(u.searchParams.has('room')){u.searchParams.delete('room');history.replaceState(null,'',u)}}
 function startRoom(ticket){
+  if(ticket.game==='carry')preloadCarryArt()
   room?.stop()
   save('sessionStorage','duo.seat',ticket)
   clearInvite()
@@ -180,7 +196,7 @@ function receive(frame){
   }
   const now=performance.now()
   run.previous=run.snapAt?visualState(run,now):null
-  if(frame.state.event!==run.lastEvent&&run.lastEvent>=0)beep(frame.state.result!==null?740:520)
+  if(run.id!=='carry'&&frame.state.event!==run.lastEvent&&run.lastEvent>=0)beep(frame.state.result!==null?740:520)
   if(run.state?.turn!==frame.state.turn||run.state?.moving&&!frame.state.moving)run.aim=null
   run.state=frame.state;run.lastEvent=frame.state.event;run.snapAt=now;run.phase=frame.phase;run.players=frame.players
   updateHUD()
@@ -217,14 +233,32 @@ content.addEventListener('click',e=>{
   if(act==='leave-now'){const live=room;const next=dialog.dataset.next||'lobby';endSession();setView(next);live?.leave()}
 })
 feature(0);renderLibrary()
-function startPractice(id,round=1){closeModal();makeRun(id,0,round,createGame(id,round-1),true);run.phase='playing';updateHUD()}
+function startPractice(id,round=1,previous=null){
+  closeModal()
+  makeRun(id,0,round,createGame(id,round-1,previous),true)
+}
 function makeRun(id,seat,round,state,practice){
   const g=gameById[id]
   if(document.fullscreenElement && document.fullscreenElement!==stage)document.exitFullscreen?.().catch(()=>{})
   run={id,seat,round,state,practice,phase:'playing',players:[],color:1,power:.72,aim:null,lastEvent:-1,previous:null,snapAt:0,bot:{next:0},acc:0,stamp:performance.now(),overlayKey:'',beadHover:-1}
   keys.clear();lobby.hidden=true;stage.hidden=false;stage.dataset.game=id;$('#join').hidden=true
   document.title=g.name+' · 双人街机厅'
-  stage.innerHTML='<div class="stage-head"><div class="stage-title"><button class="icon-btn" data-stage="leave" aria-label="返回大厅" title="返回大厅">'+icon('back')+'</button><div><h1>'+g.name+'</h1><small class="mono">'+g.en+'</small></div></div><div class="stage-status"><span class="chip">'+(practice?'单人练习':'私密房间 '+room.ticket.code)+'</span><button class="icon-btn" data-stage="full" aria-label="切换全屏" title="切换全屏">'+icon('expand')+'</button></div></div><div class="stage-wrap"><div class="game-hud"><span class="player"><b>P1</b> '+(seat===0?'你':'搭档')+'</span><strong class="score" id="score"></strong><span class="player p2">'+(practice?'电脑搭档':seat===1?'你':'搭档')+' <b>P2</b></span></div><div class="field-wrap"><canvas class="board-canvas" id="board" tabindex="0" width="800" height="440" aria-label="'+g.name+'游戏区域">'+g.hint+'</canvas><div id="game-overlay" class="game-overlay" hidden></div></div><div class="game-bar"><span class="game-note" id="game-note"></span><div class="game-controls" id="controls">'+controls(id)+'</div></div></div><div class="stage-guide">'+icon('keyboard')+'<span>'+g.hint+'</span><button data-stage="rules">玩法说明</button></div>'
+  const hud = id === 'carry' ? carryHeader() : `<div class="game-hud"><span class="player"><b>P1</b> ${seat === 0 ? '你' : '搭档'}</span><strong class="score" id="score"></strong><span class="player p2">${practice ? '电脑搭档' : seat === 1 ? '你' : '搭档'} <b>P2</b></span></div>`
+  const bar = id === 'carry' ? carryConsole(seat, practice) : `<div class="game-bar"><span class="game-note" id="game-note"></span><div class="game-controls" id="controls">${controls(id)}</div></div>`
+  stage.innerHTML = `<div class="stage-head"><div class="stage-title">
+    <button class="icon-btn" data-stage="leave" aria-label="返回大厅" title="返回大厅">${icon('back')}</button>
+    <div><h1>${g.name}</h1><small class="mono">${g.en}</small></div></div>
+    <div class="stage-status"><span class="chip">${practice ? '单人练习' : '私密房间 ' + room.ticket.code}</span>
+    <button class="icon-btn" data-stage="full" aria-label="切换全屏" title="切换全屏">${icon('expand')}</button></div></div>
+    <div class="stage-wrap">${hud}<div class="field-wrap">
+    <canvas class="board-canvas" id="board" tabindex="0" width="800" height="440" aria-label="${g.name}游戏区域">${g.hint}</canvas>
+    <div id="game-overlay" class="game-overlay" hidden></div></div>${bar}</div>
+    <div class="stage-guide">${icon('keyboard')}<span>${g.hint}</span><button data-stage="rules">玩法说明</button></div>`
+  if (id === 'carry') {
+    preloadCarryArt()
+    run.updateCarry = bindCarryHud(stage, seat)
+    run.carrySoundEvent = state.event
+  }
   bindBoard();window.scrollTo(0,0)
   if(id==='pool')$('#strength').oninput=e=>{if(run)run.power=Number(e.target.value)/100}
   updateHUD()
@@ -233,7 +267,6 @@ const colorNames=['橡皮','莓红','浅粉','奶油白','薄荷绿','丁香紫'
 function controls(id){
   if(id==='pool')return '<label class="power">力度<input id="strength" type="range" min="0" max="100" value="72" aria-label="出杆力度"></label><button data-stage="shoot" class="control-btn hot">'+icon('target')+'出杆</button>'
   if(id==='tops')return '<button data-stage="dash" class="control-btn hot">'+icon('bolt')+'冲刺</button>'
-  if(id==='carry')return '<button data-stage="lift" class="control-btn">抬高</button><button data-stage="step" class="control-btn hot">'+icon('people')+'迈步</button>'
   if(id==='beads')return '<div class="palette" aria-label="豆子颜色">'+[1,2,3,4,5,6,0].map(i=>'<button data-color="'+i+'" class="swatch '+(i===0?'erase':'')+(i===1?' active':'')+'" style="--swatch:'+beadColors[i]+'" title="'+colorNames[i]+'" aria-label="'+colorNames[i]+'" aria-pressed="'+(i===1)+'">'+(i===0?icon('eraser'):'')+'</button>').join('')+'</div>'
   return ''
 }
@@ -244,6 +277,10 @@ function visualState(r,now){
   const point=(p,last)=>{
     if(!last||Math.hypot(p.x-last.x,p.y-last.y)>110||p.down!==last.down)return p
     return {...p,x:last.x+(p.x-last.x)*mix,y:last.y+(p.y-last.y)*mix}
+  }
+  if(s.id==='carry'){
+    const t=s.t+Math.min(.065,elapsed)
+    return {...s,t,distance:carryDistance(s,t)}
   }
   if(s.id==='hockey')return {...s,pads:s.pads.map((p,i)=>point(p,old.pads[i])),puck:point(s.puck,old.puck)}
   if(s.id==='tops')return {...s,t: s.t+Math.min(.08,elapsed),tops:s.tops.map((p,i)=>point(p,old.tops[i]))}
@@ -260,12 +297,15 @@ function updateHUD(){
   if(s.id==='tops'){const p=s.tops[r.seat];message='旋力 '+Math.ceil(p.energy)+'% · '+(p.cooldown>0?'冲刺冷却 '+p.cooldown.toFixed(1)+' 秒':'冲刺就绪');$('[data-stage=dash]').disabled=p.cooldown>0||s.freeze>0||r.phase!=='playing'}
   if(s.id==='beads'){headline=s.correct+' / '+patterns[s.pattern].cells.filter(Boolean).length;message=patterns[s.pattern].name+' · '+colorNames[r.color]}
   if(s.id==='carry'){
-    headline='♥'.repeat(s.hearts)+'♡'.repeat(3-s.hearts)
-    const gate=obstacles[s.next],pending=s.t-s.steps[r.seat]<.75,other=s.t-s.steps[1-r.seat]<.75
-    message=s.flash>0?s.message:pending?'等搭档迈步…':other?'搭档已迈步，跟上！':gate?(gate.high?'前方石堆 · 两人抬高':'前方低门 · 两人放低'):'走向终点'
-    const b=$('[data-stage=lift]');displayText(b,s.high[r.seat]?'放低':'抬高');b.classList.toggle('raised',s.high[r.seat])
+    r.updateCarry(s,r.phase)
+    if(r.carrySoundEvent!==s.event){
+      carrySound(s.cue)
+      r.carrySoundEvent=s.event
+    }
+  }else{
+    displayText(score,headline)
+    displayText(note,message)
   }
-  displayText(score,headline);displayText(note,message)
   const overlay=$('#game-overlay')
   const myVote=Boolean(r.players[r.seat]?.vote), otherVote=Boolean(r.players[1-r.seat]?.vote)
   const key=[r.phase,s.result,myVote,otherVote].join('|')
@@ -274,8 +314,13 @@ function updateHUD(){
   if(r.phase==='playing'){overlay.hidden=true;return}
   let title='',sub='',btn=''
   if(r.phase==='finished'){
-    title=s.result==='team'?(s.id==='beads'?'作品完成！':'护送成功！'):s.result==='failed'?'这趟护送失去平衡了':s.result===r.seat?'你赢了！':'搭档赢了！'
-    sub=s.id==='beads'?'你们一起完成了「'+patterns[s.pattern].name+'」。':s.id==='carry'?'本次一起走过 '+s.distance+' 米。':'最终比分　'+headline
+    if(s.id==='carry'){
+      overlay.hidden=false
+      overlay.innerHTML=carryResult(s,myVote,otherVote,r.practice)
+      return
+    }
+    title=s.result==='team'?'作品完成！':s.result===r.seat?'你赢了！':'搭档赢了！'
+    sub=s.id==='beads'?'你们一起完成了「'+patterns[s.pattern].name+'」。':'最终比分　'+headline
     if(!r.practice&&otherVote&&!myVote)sub+=' 搭档想再来一局。'
     btn='<button class="btn primary" data-stage="replay" '+(myVote?'disabled':'')+'>'+icon('replay')+(myVote?'等待搭档确认':'再来一局')+'</button>'
   }else{
@@ -290,7 +335,7 @@ function move(e){
     const s=run.state
     if(applyInput(s,run.seat,e)){
       if(s.result!==null)run.phase='finished'
-      if(['step','shoot','dash','bead'].includes(e.type))beep(e.type==='bead'?590:330,.055)
+      if(['shoot','dash','bead'].includes(e.type))beep(e.type==='bead'?590:330,.055)
       updateHUD()
     }
   }else room?.send(e)
@@ -314,7 +359,7 @@ stage.addEventListener('click',async e=>{
   else if(act==='full'){
     try{if(document.fullscreenElement)await document.exitFullscreen();else if(stage.requestFullscreen)await stage.requestFullscreen();else stage.classList.toggle('expanded')}catch{stage.classList.toggle('expanded')}
   }else if(act==='replay'){
-    if(run.practice)startPractice(run.id,run.round+1)
+    if(run.practice)startPractice(run.id,run.round+1,run.state)
     else{b.disabled=true;try{await room.replay()}catch{b.disabled=false;toast('未能确认，请再试一次')}}
   }else doPlayAction(act)
 })
@@ -368,7 +413,7 @@ function frame(now){
     if(r.practice&&r.phase==='playing'){
       r.acc+=Math.min(.12,Math.max(0,(now-r.stamp)/1000));r.stamp=now
       while(r.acc>=1/60){practicePartner(r.state,r.bot);tick(r.state,1/60);r.acc-=1/60}
-      if(r.state.result!==null){r.phase='finished';beep(790,.12)}
+      if(r.state.result!==null){r.phase='finished';if(r.id!=='carry')beep(790,.12)}
       if(now-lastHud>75||r.phase==='finished'){updateHUD();lastHud=now}
     }
     const canvas=$('#board');if(canvas)draw(canvas,visualState(r,now),r.seat,r)

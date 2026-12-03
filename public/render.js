@@ -1,5 +1,6 @@
-import { board, clamp, H, obstacles, pockets, W } from './engine.js'
+import { board, H, pockets, W } from './engine.js'
 import { beadColors, patterns } from './games.js'
+import { drawCarry } from './carry-scene.js'
 
 const tau = Math.PI * 2
 const blue = '#80e1ff', pink = '#ff8dbb'
@@ -114,6 +115,10 @@ function tops(c,s) {
   if(s.freeze>0)label(c,'准备对决',400,150,18,'#faffdc')
 }
 export function canvasLayout(canvas,id) {
+  if (id === 'carry') {
+    const mobile = matchMedia('(max-width:550px)').matches
+    return mobile ? {width:540,height:380,mobile} : {width:800,height:394,mobile}
+  }
   const mobile = id==='beads' && matchMedia('(max-width:550px)').matches
   return mobile ? { width:500, height:570, board:{x:52,y:150,cell:33}, ref:{x:30,y:15,cell:9}, mobile:true }
     : { width:W,height:H,board,ref:{x:66,y:98,cell:17},mobile:false }
@@ -149,58 +154,6 @@ function beads(c,s,l) {
   }
   for(const [i,k] of s.marks.entries())if(k>=0){const x=b.x+k%12*b.cell,y=b.y+Math.floor(k/12)*b.cell;c.strokeStyle=i?'#953d69':'#25768d';c.lineWidth=2;c.strokeRect(x+1,y+1,b.cell-2,b.cell-2)}
 }
-function carrier(c,x,y,high,seat,stride) {
-  const f=seat?'#c57da2':'#7daac3',b=high?-5:0
-  box(c,x-10,y+19,7,17,'#20202c');box(c,x+3,y+19,7,17,'#272537')
-  box(c,x-12+(stride%2?3:0),y+34,11,5,'#121521');box(c,x+2+(stride%2?0:3),y+34,12,5,'#151625')
-  box(c,x-11,y-9,22,33,'#252738');box(c,x-5,y-8,10,15,'#e4dcd4')
-  poly(c,[[x-2,y-8],[x+3,y-8],[x+2,y+1],[x,y+6],[x-2,y+1]],f)
-  box(c,x-8,y-24,17,17,'#ce9c86');box(c,x-6,y-23,16,12,'#e8ba98');box(c,x+4,y-19,3,3,'#342c35')
-  box(c,x-10,y-36,20,14,'#222338');box(c,x-10,y-27,20,4,f);box(c,x-15,y-25,30,4,'#161b2a')
-  box(c,x+7,y-3+b,12,6,'#333245');box(c,x+15,y-7+b,7,8,'#e5b393')
-}
-function carry(c,s) {
-  const shift=s.distance*4
-  box(c,0,0,W,H,gradient(c,0,330,'#171d3e','#4a3b61'))
-  for(let i=0;i<54;i++){const x=(i*113.7+29)%800,y=(i*i*23+14)%177;box(c,x,y,i%7?2:3,i%7?2:3,i%3?'#b5b8d1':'#f9dda5')}
-  circle(c,667,70,34,'#f6d9a6');circle(c,680,61,33,'#242442')
-  for(let layer=0;layer<2;layer++){
-    const color=layer?'#223446':'#343750',base=layer?233:190
-    for(let i=-1;i<9;i++){const x=i*140-shift*(layer?.38:.12)%140;poly(c,[[x-120,base+65],[x+20,base-58-(i%3)*16],[x+140,base+65]],color)}
-  }
-  for(let i=0;i<15;i++){const x=(i*77-shift*.6%77)-40,y=264+(i%3)*5;box(c,x,y-30,17,32,'#182c38',7);box(c,x-3,y-3,23,5,'#162936');line(c,x+8,y-24,x+8,y-11,'#536175',2);line(c,x+4,y-19,x+12,y-19,'#536175',2)}
-  box(c,0,285,W,155,gradient(c,285,440,'#384347','#202c36'))
-  for(let y=318;y<437;y+=18)for(let i=-1;i<16;i++){const x=i*64+(y%3)*9-shift%64;box(c,x,y,49,3,'#64716d44');box(c,x+7,y+4,31,2,'#111f2a55')}
-  const gate=obstacles[s.next]
-  if(gate){
-    const x=clamp(418+(gate.at-s.distance)*10,404,790)
-    if(gate.high){
-      poly(c,[[x-30,317],[x-24,294],[x-7,283],[x+12,286],[x+26,315]],'#707380','#a0a2a8',2)
-      poly(c,[[x-10,315],[x-1,300],[x+16,296],[x+29,315]],'#505d6b')
-    }else{
-      box(c,x-22,188,11,131,'#39414e');box(c,x+42,188,12,131,'#39414e')
-      box(c,x-29,184,88,18,'#7d7888');box(c,x-25,180,81,8,'#b4a8af')
-      for(let k=0;k<5;k++)box(c,x-23,212+k*21,11,3,'#68707c')
-    }
-  }else{box(c,623,171,7,149,'#8f908c');poly(c,[[630,172],[685,175],[674,189],[685,199],[630,196]],'#c3e38a')}
-  const walk=Math.sin(s.stride*Math.PI*.5)*3, rear=s.high[0]?-12:5,front=s.high[1]?-12:5
-  c.save();c.translate(331,268+walk+(front+rear)/2);c.rotate(Math.atan2(front-rear,145))
-  box(c,-123,0,246,8,'#8e644b');poly(c,[[-94,-13],[-78,-33],[55,-36],[91,-25],[86,-1],[-83,0]],'#81523c','#362b30',4)
-  poly(c,[[-92,-13],[-77,-29],[53,-32],[87,-23],[60,-14]],'#ad7751');line(c,-84,-8,85,-16,'#d8ae72',3)
-  for(const x of [-56,7,55])box(c,x,-8,10,5,'#ecc88e',1)
-  c.restore()
-  carrier(c,213,276+walk,s.high[0],0,s.stride);carrier(c,439,276-walk,s.high[1],1,s.stride+1)
-  for(const [i,x] of [[0,213],[1,439]]){
-    const pending=s.t-s.steps[i]<.75
-    label(c,'P'+(i+1)+' · '+(s.high[i]?'高':'低')+(pending?' ✓':''),x,216,14,pending?'#cefa83':colors[i])
-  }
-  box(c,28,30,236,45,'#171d30c9',9)
-  label(c,gate?(gate.high?'石堆 · 两人抬高':'低拱门 · 两人放低')+'  '+Math.max(0,gate.at-s.distance)+' m':'终点就在前方',145,53,16,'#f7e7cb')
-  box(c,45,382,710,10,'#192330',5);box(c,45,382,Math.max(4,7.1*s.distance),10,'#c0e98b',5)
-  label(c,s.distance+' / 100 m',400,412,16,'#dae0d3')
-  if(s.flash>0)box(c,0,0,W,H,'rgba(231,103,120,'+(s.flash*.22)+')')
-}
-
 export function draw(canvas,s,seat,ui={}) {
   const l=canvasLayout(canvas,s.id),rect=canvas.getBoundingClientRect()
   if(!rect.width || !rect.height)return
@@ -213,5 +166,5 @@ export function draw(canvas,s,seat,ui={}) {
   else if(s.id==='pool')pool(c,s,seat,ui)
   else if(s.id==='tops')tops(c,s)
   else if(s.id==='beads')beads(c,s,l)
-  else carry(c,s)
+  else drawCarry(c,s,l,seat)
 }
