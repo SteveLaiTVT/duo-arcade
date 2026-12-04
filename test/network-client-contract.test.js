@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 
 const source = await readFile(new URL('../android/src/games/duoarcade/NetworkClient.java', import.meta.url), 'utf8')
 
@@ -20,7 +21,10 @@ test('online identity survives a transient stream outage', () => {
 })
 
 test('queued input captures round and sequence before the serial worker runs', () => {
-  const method = between('public void sendEvent(JSONObject event)', '    private void sendInputUntilAccepted')
+  const method = between('public int sendEventTracked(JSONObject event)', '    private void sendInputUntilAccepted')
+  assert.match(source, /public void sendEvent\(JSONObject event\)\s*\{\s*sendEventTracked\(event\);/)
+  assert.match(method, /return seq/)
+  assert.match(method, /return -1/)
   assert.match(method, /round\s*=\s*currentRound/)
   assert.match(method, /seq\s*=\s*\+\+nextSeq/)
   assert.match(method, /copy\.put\("seq",\s*seq\)/)
@@ -66,4 +70,14 @@ test('expiry closes the session and disconnect is off the caller thread', () => 
 test('join advertises only games implemented by the Android client', () => {
   const join = between('public void joinRoom', '    private long beginSessionAttempt')
   for (const game of ['hockey', 'pool', 'carry', 'beads']) assert.match(join, new RegExp(`supportedGames.*${game}`, 's'))
+})
+
+test('beads snapshot contract protects pending cells and restores prevOwner on undo', () => {
+  const beads = readFileSync(new URL('../android/src/games/duoarcade/BeadsGameView.java', import.meta.url), 'utf8')
+  assert.match(beads, /pendingCellSeq\[i\]/)
+  assert.match(beads, /pendingSeq > myAck/)
+  assert.match(beads, /if \(waitingForLocal\)/)
+  assert.match(beads, /cellOwner\[ed\.index\] = ed\.prevOwner/)
+  assert.match(beads, /new BeadEdit\(cur, cells\[cur\], cellOwner\[cur\], fillColor\)/)
+  assert.doesNotMatch(beads, /DuoUndoDiag/)
 })
