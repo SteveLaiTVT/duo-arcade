@@ -162,6 +162,8 @@ export function makeArcade({ password = '', reconnectMs = 90000 } = {}) {
       const room = rooms.get(code)
       if (!room) throw problem(404, '房间不存在或已关闭，请检查邀请码')
       if (action === 'join') {
+        if (data.supportedGames !== undefined && (!Array.isArray(data.supportedGames) || !data.supportedGames.every(id => typeof id === 'string'))) throw problem(400, '客户端游戏列表无效')
+        if (data.supportedGames && !data.supportedGames.includes(room.game)) throw problem(409, '此游戏需要网页端，请使用浏览器加入')
         if (room.players[1]) throw problem(409, '这个房间的两个座位都有人了')
         room.players[1] = seat()
         adjustPhase(room)

@@ -5,7 +5,10 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -218,7 +221,16 @@ public final class LobbyView extends FrameLayout {
     }
 
     private void updateServerLabel() {
-        String host = (serverUrl == null || serverUrl.isEmpty()) ? "未配置服务器（可直接单人开玩）" : ("联机服务器: " + serverUrl);
+        String host;
+        if (serverUrl == null || serverUrl.isEmpty()) {
+            host = "未配置服务器 · 可直接单人开玩，联机请先设置";
+        } else if (serverUrl.startsWith("https://")) {
+            host = "联机服务器（HTTPS 安全）: " + serverUrl;
+        } else if (serverUrl.startsWith("http://")) {
+            host = "联机服务器（HTTP 明文，有窃听风险）: " + serverUrl;
+        } else {
+            host = "服务器地址无效 · 请在联机设置中修正";
+        }
         serverStatusLabel.setText("原生引擎 · 低功耗 60FPS · " + host);
     }
 
@@ -228,7 +240,7 @@ public final class LobbyView extends FrameLayout {
         form.setPadding(dp(18), dp(12), dp(18), dp(4));
 
         EditText etUrl = new EditText(ctx);
-        etUrl.setHint("http://127.0.0.1:3000");
+        etUrl.setHint("可达服务器 URL，如 https://arcade.example.com");
         etUrl.setText(serverUrl);
         etUrl.setSingleLine(true);
         etUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -244,34 +256,108 @@ public final class LobbyView extends FrameLayout {
             .setTitle("联机服务器设置")
             .setView(form)
             .setPositiveButton("保存", (d, w) -> {
-                serverUrl = etUrl.getText().toString().trim();
+                String rawUrl = etUrl.getText().toString().trim();
+                String extractedCode = extractRoomCode(rawUrl);
+                serverUrl = normalizeServerUrl(rawUrl);
                 password = etPass.getText().toString().trim();
+                if (serverUrl.isEmpty() && !rawUrl.isEmpty()) {
+                    showError(ctx, "服务器地址无效", "请输入以 http:// 或 https:// 开头、且包含主机名的可达服务器地址。不要填写 127.0.0.1，除非服务就在本机。");
+                    return;
+                }
                 updateServerLabel();
                 callback.onSaveServerConfig(serverUrl, password);
+                if (extractedCode != null) showError(ctx, "已提取房间码", "已保存服务器地址。加入时可使用房间码 " + extractedCode + "。");
             })
             .setNegativeButton("取消", null)
             .show();
     }
 
     private void showJoinDialog(Context ctx) {
+        LinearLayout form = new LinearLayout(ctx);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(18), dp(10), dp(18), dp(4));
+
+        EditText etUrl = new EditText(ctx);
+        etUrl.setHint("服务器 URL，或粘贴完整邀请链接");
+        etUrl.setText(serverUrl);
+        etUrl.setSingleLine(true);
+        etUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        form.addView(etUrl);
+
         EditText etCode = new EditText(ctx);
-        etCode.setHint("输入 6 位房间邀请码");
+        etCode.setHint("6 位房间邀请码，或粘贴邀请链接自动提取");
         etCode.setSingleLine(true);
         etCode.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
-        LinearLayout box = new LinearLayout(ctx);
-        box.setPadding(dp(18), dp(10), dp(18), dp(4));
-        box.addView(etCode, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        form.addView(etCode, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        etUrl.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                String code = extractRoomCode(s.toString().trim());
+                if (code != null && !code.equals(etCode.getText().toString())) {
+                    String root = normalizeServerUrl(s.toString().trim());
+                    if (!root.isEmpty()) etUrl.setText(root);
+                    etCode.setText(code);
+                    etCode.setSelection(etCode.length());
+                }
+            }
+            public void afterTextChanged(Editable s) {}
+        });
+        etCode.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            public void afterTextChanged(Editable s) {
+                String normalized = s.toString().trim().toUpperCase();
+                if (normalized.length() == 6 && !normalized.equals(s.toString().trim())) {
+                    etCode.setText(normalized);
+                    etCode.setSelection(etCode.length());
+                }
+            }
+        });
 
         new AlertDialog.Builder(ctx)
             .setTitle("加入双人房间")
-            .setView(box)
+            .setView(form)
             .setPositiveButton("加入", (d, w) -> {
+                String rawUrl = etUrl.getText().toString().trim();
+                String normalizedUrl = normalizeServerUrl(rawUrl);
                 String code = etCode.getText().toString().trim().toUpperCase();
-                if (!code.isEmpty()) {
+                if (normalizedUrl.isEmpty()) {
+                    showError(ctx, "无法加入", "请先填写可达服务器 URL。真机上的 127.0.0.1 指向手机自己，不是你的电脑。");
+                } else if (!code.matches("[A-Z0-9]{6}")) {
+                    showError(ctx, "房间码无效", "房间码必须是恰好 6 位字母或数字，请检查邀请链接或邀请码。");
+                } else {
+                    serverUrl = normalizedUrl;
+                    updateServerLabel();
                     callback.onJoinOnline(serverUrl, password, code);
                 }
             })
             .setNegativeButton("取消", null)
             .show();
+    }
+
+    private String normalizeServerUrl(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        try {
+            Uri uri = Uri.parse(raw.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) || uri.getHost() == null) return "";
+            return uri.buildUpon().clearQuery().fragment(null).build().toString().replaceAll("/+$", "");
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private String extractRoomCode(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return null;
+        try {
+            Uri uri = Uri.parse(raw.trim());
+            String code = uri.getQueryParameter("room");
+            if (code != null && code.trim().matches("[A-Za-z0-9]{6}")) return code.trim().toUpperCase();
+        } catch (RuntimeException ignored) {}
+        return null;
+    }
+
+    private void showError(Context ctx, String title, String message) {
+        new AlertDialog.Builder(ctx).setTitle(title).setMessage(message).setPositiveButton("知道了", null).show();
     }
 }

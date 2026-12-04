@@ -77,6 +77,21 @@ test('服务口令保护双方，断开的房间过期，静态资源可从首�
   for(const path of ['/','/app.js','/style.css','/art/hockey.webp','/art/carry.webp'])assert.equal((await fetch(base+path)).status,200)
 })
 
+test('客户端不支持的游戏不会占用第二座位，网页端仍可加入', async t => {
+  const { post, open } = await host(t)
+  const first = (await post('/api/rooms', { game: 'hunt' })).value
+  const path = '/api/rooms/' + first.code + '/'
+  const stream = await open(first)
+  await stream.until(f => f.phase === 'waiting')
+  const unsupported = await post(path + 'join', { supportedGames: ['beads', 'pool', 'hockey', 'carry'] })
+  assert.equal(unsupported.status, 409)
+  assert.match(unsupported.value.error, /网页端/)
+  assert.equal((await post(path + 'join', { supportedGames: 'hunt' })).status, 400)
+  const compatible = await post(path + 'join', {})
+  assert.equal(compatible.status, 201)
+  assert.equal(compatible.value.seat, 1)
+})
+
 test('两端能看到气垫球、台球、陀螺和抬棺的对方操作',async t=>{
   const {post,open}=await host(t)
   for(const game of ['hockey','pool','tops','carry']){
