@@ -295,27 +295,33 @@ public final class NetworkClient {
     }
 
     public void sendEvent(JSONObject event) {
-        if (event == null) return;
+        sendEventTracked(event);
+    }
+
+    /** Enqueues an event and returns its local sequence, or -1 when it was not queued. */
+    public int sendEventTracked(JSONObject event) {
+        if (event == null) return -1;
         final JSONObject copy;
         final RoomTicket t;
         final long g;
         final int round;
         final int seq;
-        try { copy = new JSONObject(event.toString()); } catch (Exception e) { postError("输入事件无效"); return; }
+        try { copy = new JSONObject(event.toString()); } catch (Exception e) { postError("输入事件无效"); return -1; }
         synchronized (stateLock) {
             t = currentTicket;
             g = generation.get();
             round = currentRound;
-            if (t == null || terminalGeneration == g || round <= 0) return;
+            if (t == null || terminalGeneration == g || round <= 0) return -1;
             seq = ++nextSeq;
         }
         try {
             copy.put("seq", seq);
         } catch (Exception e) {
             postError("输入事件无效");
-            return;
+            return -1;
         }
-        enqueueInput(() -> sendInputUntilAccepted(copy, t, g, round, seq));
+        if (!enqueueInput(() -> sendInputUntilAccepted(copy, t, g, round, seq))) return -1;
+        return seq;
     }
 
     private void sendInputUntilAccepted(JSONObject event, RoomTicket t, long g, int round, int seq) {
@@ -371,8 +377,8 @@ public final class NetworkClient {
         });
     }
 
-    private void enqueueInput(Runnable task) {
-        try { input.execute(task); } catch (RuntimeException e) { postError("输入队列已满"); }
+    private boolean enqueueInput(Runnable task) {
+        try { input.execute(task); return true; } catch (RuntimeException e) { postError("输入队列已满"); return false; }
     }
 
     private void clearInputQueue() {

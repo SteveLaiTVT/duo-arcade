@@ -71,10 +71,12 @@ public final class BeadsGameView extends GameView {
     private static final class BeadEdit {
         final int index;
         final int prevColor;
+        final int prevOwner;
         final int newColor;
-        BeadEdit(int index, int prevColor, int newColor) {
+        BeadEdit(int index, int prevColor, int prevOwner, int newColor) {
             this.index = index;
             this.prevColor = prevColor;
+            this.prevOwner = prevOwner;
             this.newColor = newColor;
         }
     }
@@ -116,6 +118,8 @@ public final class BeadsGameView extends GameView {
     // Per-player Undo stack (ONLY my own edits; never undoes partner's edits!)
     private final Deque<List<BeadEdit>> undoStack = new ArrayDeque<>();
     private List<BeadEdit> activeStrokeEdits = null;
+    private int[] pendingCellSeq = new int[144];
+    private int[] pendingCellValue = new int[144];
 
     // Reference comparison image
     private Bitmap originalPhoto = null;
@@ -207,6 +211,8 @@ public final class BeadsGameView extends GameView {
         target = new int[144];
         cells = new int[144];
         cellOwner = new int[144];
+        pendingCellSeq = new int[144];
+        pendingCellValue = new int[144];
         for (int i = 0; i < 144; i++) cellOwner[i] = -1;
         totalTarget = 0;
         for (int r = 0; r < 12; r++) {
@@ -220,6 +226,7 @@ public final class BeadsGameView extends GameView {
         correctCount = 0;
         placedCount[0] = placedCount[1] = 0;
         undoStack.clear();
+        clearPendingCells();
         posterMode = false;
         stickers.clear();
         serverResult = null;
@@ -283,11 +290,14 @@ public final class BeadsGameView extends GameView {
         target = newTarget;
         cells = new int[sz * sz];
         cellOwner = new int[sz * sz];
+        pendingCellSeq = new int[sz * sz];
+        pendingCellValue = new int[sz * sz];
         for (int i = 0; i < cellOwner.length; i++) cellOwner[i] = -1;
         totalTarget = count;
         correctCount = 0;
         placedCount[0] = placedCount[1] = 0;
         undoStack.clear();
+        clearPendingCells();
         zoom = 1f; panX = 0f; panY = 0f;
         posterMode = false;
         rebuildActivePalette();
@@ -306,7 +316,9 @@ public final class BeadsGameView extends GameView {
                 for (int v : target) tgt.put(v);
                 ev.put("palette", pal);
                 ev.put("target", tgt);
-                network.sendEvent(ev);
+                if (network.sendEventTracked(ev) < 0 && host != null) {
+                    host.onToast("操作队列已满，图案尚未同步");
+                }
             } catch (Throwable ignored) {}
         }
     }
@@ -440,10 +452,13 @@ public final class BeadsGameView extends GameView {
             if (cells.length != target.length) {
                 cells = new int[target.length];
                 cellOwner = new int[target.length];
+                pendingCellSeq = new int[target.length];
+                pendingCellValue = new int[target.length];
                 changed = true;
             }
             if (changed) {
                 undoStack.clear();
+                clearPendingCells();
                 posterMode = false;
                 stickers.clear();
                 partnerMark[0] = partnerMark[1] = -1;
@@ -454,23 +469,36 @@ public final class BeadsGameView extends GameView {
             if (roundChanged) {
                 myReplayVote = false;
                 partnerReplayVote = false;
+                clearPendingCells();
             }
             JSONArray arr = s.optJSONArray("cells");
             JSONArray mk = s.optJSONArray("marks");
             int otherSeat = 1 - mySeat;
             int otherMark = (mk != null && mk.length() >= 2) ? mk.optInt(otherSeat, -1) : -1;
+            int myAck = 0;
+            if (players != null && mySeat < players.length()) {
+                JSONObject me = players.optJSONObject(mySeat);
+                if (me != null) myAck = me.optInt("ack", 0);
+            }
+            boolean playing = "playing".equals(serverPhase);
+            if (!playing) clearPendingCells();
             if (arr != null && arr.length() == cells.length) {
                 int corr = 0;
                 for (int i = 0; i < arr.length(); i++) {
                     int nv = arr.getInt(i);
+                    int pendingSeq = pendingCellSeq[i];
+                    boolean waitingForLocal = playing && pendingSeq > myAck;
+                    boolean confirmedLocal = pendingSeq > 0 && pendingSeq <= myAck;
+                    if (waitingForLocal) {
+                        if (target[i] > 0 && cells[i] == target[i]) corr++;
+                        continue;
+                    }
+                    if (confirmedLocal) pendingCellSeq[i] = 0;
                     if (nv != cells[i]) {
                         if (nv == 0) {
                             cellOwner[i] = -1;
                         } else {
-                        // If changed remotely while we didn't just set it, attribute to partner
-                            if (i == otherMark || cellOwner[i] != mySeat) {
-                                cellOwner[i] = otherSeat;
-                            }
+                            cellOwner[i] = confirmedLocal && nv == pendingCellValue[i] ? mySeat : otherSeat;
                         }
                         cells[i] = nv;
                     }
@@ -502,6 +530,11 @@ public final class BeadsGameView extends GameView {
         if (a == null || b == null || a.length != b.length) return false;
         for (int i = 0; i < a.length; i++) if (a[i] != b[i]) return false;
         return true;
+    }
+
+    private void clearPendingCells() {
+        java.util.Arrays.fill(pendingCellSeq, 0);
+        java.util.Arrays.fill(pendingCellValue, 0);
     }
 
     private void spawnFloatingEmoji(String text) {
@@ -561,13 +594,14 @@ public final class BeadsGameView extends GameView {
         if (idx < 0 || idx >= target.length) return;
         if (cells[idx] == color) return;
         int prev = cells[idx];
+        int prevOwner = cellOwner[idx];
         cells[idx] = color;
         cellOwner[idx] = mySeat;
         partnerMark[mySeat] = idx;
         placedCount[mySeat]++;
         popAnimCell = idx;
         popAnimTimer = 1f;
-        if (batch != null) batch.add(new BeadEdit(idx, prev, color));
+        if (batch != null) batch.add(new BeadEdit(idx, prev, prevOwner, color));
         sound.playBeadPop();
         haptics.tick();
         recalcCorrect();
@@ -578,8 +612,24 @@ public final class BeadsGameView extends GameView {
                 ev.put("type", "bead");
                 ev.put("index", idx);
                 ev.put("color", color);
-                network.sendEvent(ev);
-            } catch (Throwable ignored) {}
+                int seq = network.sendEventTracked(ev);
+                if (seq < 0) {
+                    cells[idx] = prev;
+                    cellOwner[idx] = prevOwner;
+                    placedCount[mySeat]--;
+                    if (batch != null && !batch.isEmpty()) batch.remove(batch.size() - 1);
+                    recalcCorrect();
+                    return;
+                }
+                pendingCellSeq[idx] = seq;
+                pendingCellValue[idx] = color;
+            } catch (Throwable ignored) {
+                cells[idx] = prev;
+                cellOwner[idx] = prevOwner;
+                placedCount[mySeat]--;
+                if (batch != null && !batch.isEmpty()) batch.remove(batch.size() - 1);
+                recalcCorrect();
+            }
         }
     }
 
@@ -596,7 +646,7 @@ public final class BeadsGameView extends GameView {
         while (!q.isEmpty()) {
             int cur = q.poll();
             if (cells[cur] != fillColor) {
-                batch.add(new BeadEdit(cur, cells[cur], fillColor));
+                batch.add(new BeadEdit(cur, cells[cur], cellOwner[cur], fillColor));
                 cells[cur] = fillColor;
                 cellOwner[cur] = mySeat;
                 placedCount[mySeat]++;
@@ -616,7 +666,6 @@ public final class BeadsGameView extends GameView {
             }
         }
         if (!changed.isEmpty()) {
-            pushUndoBatch(batch);
             partnerMark[mySeat] = startIdx;
             sound.playBeadFill();
             haptics.hit(0.5f);
@@ -629,9 +678,31 @@ public final class BeadsGameView extends GameView {
                     JSONArray arr = new JSONArray();
                     for (int i : changed) arr.put(i);
                     ev.put("indices", arr);
-                    network.sendEvent(ev);
-                } catch (Throwable ignored) {}
+                    int seq = network.sendEventTracked(ev);
+                    if (seq < 0) {
+                        for (BeadEdit edit : batch) {
+                            cells[edit.index] = edit.prevColor;
+                            cellOwner[edit.index] = edit.prevOwner;
+                            placedCount[mySeat]--;
+                        }
+                        recalcCorrect();
+                        return;
+                    }
+                    for (int i : changed) {
+                        pendingCellSeq[i] = seq;
+                        pendingCellValue[i] = fillColor;
+                    }
+                } catch (Throwable ignored) {
+                    for (BeadEdit edit : batch) {
+                        cells[edit.index] = edit.prevColor;
+                        cellOwner[edit.index] = edit.prevOwner;
+                        placedCount[mySeat]--;
+                    }
+                    recalcCorrect();
+                    return;
+                }
             }
+            pushUndoBatch(batch);
         }
     }
 
@@ -652,6 +723,7 @@ public final class BeadsGameView extends GameView {
                 // Skip if the other player has since modified this cell!
                 if (cellOwner[ed.index] != mySeat || cells[ed.index] != ed.newColor) continue;
                 cells[ed.index] = ed.prevColor;
+                cellOwner[ed.index] = ed.prevOwner;
                 reverted++;
                 if (online && network != null) {
                     try {
@@ -659,8 +731,20 @@ public final class BeadsGameView extends GameView {
                         ev.put("type", "bead");
                         ev.put("index", ed.index);
                         ev.put("color", ed.prevColor);
-                        network.sendEvent(ev);
-                    } catch (Throwable ignored) {}
+                        int seq = network.sendEventTracked(ev);
+                        if (seq < 0) {
+                            cells[ed.index] = ed.newColor;
+                            cellOwner[ed.index] = mySeat;
+                            reverted--;
+                            continue;
+                        }
+                        pendingCellSeq[ed.index] = seq;
+                        pendingCellValue[ed.index] = ed.prevColor;
+                    } catch (Throwable ignored) {
+                        cells[ed.index] = ed.newColor;
+                        cellOwner[ed.index] = mySeat;
+                        reverted--;
+                    }
                 }
             }
             if (reverted > 0) {
