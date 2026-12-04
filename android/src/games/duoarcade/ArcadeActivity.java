@@ -1,6 +1,9 @@
 package games.duoarcade;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -22,6 +25,7 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     private static final int REQ_PICK_PHOTO = 1001;
     private static final String PREF_SERVER = "server";
     private static final String PREF_PASS = "password";
+    private static final String DEFAULT_SERVER = "https://game.bloomyeon.site";
 
     private SharedPreferences prefs;
     private FrameLayout root;
@@ -109,7 +113,8 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         network.setListener(null);
         network.leave();
 
-        String savedUrl = prefs.getString(PREF_SERVER, "http://127.0.0.1:3000");
+        // On a real phone, 127.0.0.1 is the phone itself, not the host computer.
+        String savedUrl = prefs.getString(PREF_SERVER, DEFAULT_SERVER);
         String savedPass = prefs.getString(PREF_PASS, "");
 
         root.removeAllViews();
@@ -126,8 +131,8 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
                 network.createRoom(serverUrl, password, gameId, new NetworkClient.TicketCallback() {
                     @Override
                     public void onSuccess(NetworkClient.RoomTicket ticket) {
-                        onToast("房间已创建！邀请码: " + ticket.code);
                         launchGame(ticket.game, true);
+                        showInvite(ticket);
                     }
 
                     @Override
@@ -144,6 +149,14 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
                 network.joinRoom(serverUrl, password, roomCode, new NetworkClient.TicketCallback() {
                     @Override
                     public void onSuccess(NetworkClient.RoomTicket ticket) {
+                        if (!supportsNativeGame(ticket.game)) {
+                            network.leave();
+                            new AlertDialog.Builder(ArcadeActivity.this)
+                                .setTitle("此游戏仅支持网页端")
+                                .setMessage("当前 APK 暂不支持这个游戏。请双方使用网页端重新建房；本次加入的房间已关闭。")
+                                .setPositiveButton("知道了", null).show();
+                            return;
+                        }
                         onToast("已加入房间 " + ticket.code + "！");
                         launchGame(ticket.game, true);
                     }
@@ -169,6 +182,24 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         prefs.edit().putString(PREF_SERVER, url).putString(PREF_PASS, pass).apply();
     }
 
+    private boolean supportsNativeGame(String gameId) {
+        return "hockey".equals(gameId) || "pool".equals(gameId)
+            || "carry".equals(gameId) || "beads".equals(gameId);
+    }
+
+    private void showInvite(NetworkClient.RoomTicket ticket) {
+        new AlertDialog.Builder(this)
+            .setTitle("房间已创建")
+            .setMessage("邀请码：" + ticket.code + "\n请把邀请码和服务器地址发给搭档；双方使用相同的双人口令。")
+            .setPositiveButton("复制邀请码", (dialog, which) -> {
+                ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                clipboard.setPrimaryClip(ClipData.newPlainText("邀请码", ticket.code));
+                onToast("邀请码已复制");
+            })
+            .setNegativeButton("继续等待", null)
+            .show();
+    }
+
     private void launchGame(String gameId, boolean online) {
         root.removeAllViews();
         NetworkClient net = online ? network : null;
@@ -183,11 +214,16 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         }
 
         if (online) {
+            NetworkClient.RoomTicket ticket = network.getTicket();
+            if (ticket != null) activeGame.setRoomStatus(ticket.code, "waiting");
             network.setListener(new NetworkClient.Listener() {
                 @Override
                 public void onState(JSONObject snapshot) {
                     GameView g = activeGame;
-                    if (g != null) g.onServerSnapshot(snapshot);
+                    if (g != null) {
+                        g.setRoomStatus(snapshot.optString("code", ""), snapshot.optString("phase", ""));
+                        g.onServerSnapshot(snapshot);
+                    }
                 }
 
                 @Override

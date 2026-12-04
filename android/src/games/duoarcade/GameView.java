@@ -23,6 +23,8 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
     private final Paint uiBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint uiStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint uiTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private String roomCode = "";
+    private String roomPhase = "";
 
     public interface HostCallback {
         void onExitGame();
@@ -106,6 +108,7 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
         if (canvas != null) {
             try {
                 renderGame(canvas, canvas.getWidth(), canvas.getHeight());
+                drawRoomStatus(canvas);
             } finally {
                 try { holder.unlockCanvasAndPost(canvas); } catch (Throwable ignored) {}
             }
@@ -135,6 +138,22 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
     protected void onViewportChanged(int width, int height) {}
     protected abstract void updateGame(float dt);
     protected abstract void renderGame(Canvas canvas, int width, int height);
+    public void setRoomStatus(String code, String phase) {
+        roomCode = code == null ? "" : code;
+        roomPhase = phase == null ? "" : phase;
+    }
+    private void drawRoomStatus(Canvas canvas) {
+        String text;
+        if ("waiting".equals(roomPhase)) text = "房间 " + roomCode + " · 等待搭档加入";
+        else if ("paused".equals(roomPhase)) text = "对局已暂停 · 等待重新连接，请重新操作";
+        else return;
+        float width = Math.min(canvas.getWidth() - 24f * dp, Math.max(220f * dp, uiTextPaint.measureText(text) + 32f * dp));
+        float left = (canvas.getWidth() - width) / 2f;
+        RectF box = new RectF(left, canvas.getHeight() * .46f, left + width, canvas.getHeight() * .46f + 44f * dp);
+        canvas.drawRoundRect(box, 10f * dp, 10f * dp, uiBgPaint);
+        canvas.drawRoundRect(box, 10f * dp, 10f * dp, uiStrokePaint);
+        canvas.drawText(text, box.centerX(), box.centerY() - (uiTextPaint.descent() + uiTextPaint.ascent()) * .5f, uiTextPaint);
+    }
     public void onServerSnapshot(org.json.JSONObject snapshot) {}
     public void onPhotoSelected(android.graphics.Bitmap bitmap) {}
     public void onDestroy() { stopLoop(); }
