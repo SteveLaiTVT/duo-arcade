@@ -116,11 +116,11 @@ export function mountBeadStudio(root, { work, onClose, getConfig, generateImage 
         <div class="bead-signatures" data-signatures><label>签名 A<input type="text" data-sign-a maxlength="16" placeholder="你的昵称"></label><label>签名 B<input type="text" data-sign-b maxlength="16" placeholder="搭档的昵称"></label></div>
       </div>
       <details class="bead-section bead-ai">
-        <summary>${icon('star')}MiniMax 生图<span data-ai-state>检查中</span>${icon('down')}</summary>
+        <summary>${icon('star')}AI 生图<span data-ai-state>检查中</span>${icon('down')}</summary>
         <p class="bead-help" data-ai-help>生成适合拼豆的可爱像素画。</p>
         <form data-ai-form hidden>
           <label>图片描述<textarea data-ai-prompt rows="2" required maxlength="320" placeholder="例如 一对戴草帽的小猫，分别戴红帽带和绿帽带"></textarea></label>
-          <label class="bead-reference" data-reference-box hidden><input type="checkbox" data-reference>将第一张照片发送给 MiniMax 作参考</label>
+          <label class="bead-reference" data-reference-box hidden><input type="checkbox" data-reference>发送第一张照片作为生图参考</label>
           <label data-password-box hidden>双人口令<input data-password type="password" maxlength="256" autocomplete="off"></label>
           <button class="btn secondary" type="submit">${icon('star')}生成拼豆素材</button>
         </form>
@@ -345,7 +345,7 @@ export function mountBeadStudio(root, { work, onClose, getConfig, generateImage 
     if (stopped) return
     aiForm.hidden = !settings?.beadsAI
     aiStatus.textContent = settings?.beadsAI ? '可用' : '待启用'
-    if (!settings?.beadsAI) $('[data-ai-help]').textContent = '服务器启用 MiniMax 后，可以用描述或参考照片生成拼豆素材。'
+    if (!settings?.beadsAI) $('[data-ai-help]').textContent = '服务器启用生图后，可以用描述或参考照片生成拼豆素材。'
     $('[data-password-box]').hidden = !settings?.locked
   })
   aiForm.onsubmit = async event => {
@@ -358,7 +358,7 @@ export function mountBeadStudio(root, { work, onClose, getConfig, generateImage 
     const submit = aiForm.querySelector('button')
     submit.disabled = true
     aiStatus.textContent = '正在生成'
-    say('MiniMax 正在生成拼豆素材。')
+    say('正在生成拼豆素材。')
     try {
       const reference = photos[0] && $('[data-reference]').checked ? referenceImage(photos[0]) : undefined
       const blob = await generateImage({ prompt, reference, pair: mode === 'pair', password: $('[data-password]').value }, request.signal)
@@ -367,7 +367,7 @@ export function mountBeadStudio(root, { work, onClose, getConfig, generateImage 
         const image = await fileImage(url)
         if (stopped || request.signal.aborted) return
         version[0]++
-        setPhoto(0, image, 'MiniMax 拼豆素材')
+        setPhoto(0, image, 'AI 拼豆素材')
         say('生图完成，已转换为拼豆。')
       } finally { URL.revokeObjectURL(url) }
     } catch (error) {

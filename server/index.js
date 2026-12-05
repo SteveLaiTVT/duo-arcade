@@ -8,7 +8,7 @@ import { createGame, applyInput, setBeadReference, tick } from '../public/engine
 import { gameById } from '../public/games.js'
 import { stopCarry } from '../public/carry.js'
 import { huntView, stopHunt } from '../public/hunt.js'
-import { miniMaxBeadImage, readBeadImageRequest } from './bead-image.js'
+import { configureBeadImage, readBeadImageRequest } from './bead-image.js'
 
 const publicRoot = fileURLToPath(new URL('../public/', import.meta.url))
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -80,7 +80,7 @@ async function serveFile(pathname, req, res) {
   else createReadStream(file).on('error', () => res.destroy()).pipe(res)
 }
 
-export function makeArcade({ password = '', reconnectMs = 90000, generateBeadImage } = {}) {
+export function makeArcade({ password = '', reconnectMs = 90000, generateBeadImage, beadImageProvider } = {}) {
   const rooms = new Map()
   const attempts = new Map()
   const passwordHash = password ? hash(password) : null
@@ -157,7 +157,8 @@ export function makeArcade({ password = '', reconnectMs = 90000, generateBeadIma
         return await serveFile(path, req, res)
       }
       if (req.method === 'GET' && path === '/api/config') return json(res, 200, {
-        locked: Boolean(passwordHash), ...(generateBeadImage ? { beadsAI: true } : {})
+        locked: Boolean(passwordHash), ...(generateBeadImage ? { beadsAI: true } : {}),
+        ...(generateBeadImage && beadImageProvider ? { beadsImageProvider: beadImageProvider } : {})
       })
       if (req.method === 'POST' && req.headers['sec-fetch-site'] === 'cross-site') throw problem(403, '请从游戏厅发起操作')
       if (req.method === 'POST' && path === '/api/beads/generate') {
@@ -299,9 +300,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const host = arg('--host') || process.env.HOST || '0.0.0.0'
   const configuredPassword = process.env.ARCADE_PASSWORD
   const password = configuredPassword === undefined ? randomBytes(8).toString('base64url') : configuredPassword
-  const imageKey = process.env.MINIMAX_API_KEY?.trim()
-  const generateBeadImage = imageKey ? miniMaxBeadImage(imageKey, process.env.MINIMAX_REGION) : undefined
-  const arcade = makeArcade({ password, generateBeadImage })
+  const arcade = makeArcade({ password, ...configureBeadImage(process.env) })
   if (configuredPassword === undefined) console.log('本次双人口令 ' + password)
   arcade.server.listen(port, host, () => console.log('双人街机厅已启动，端口 ' + arcade.server.address().port))
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => arcade.close())

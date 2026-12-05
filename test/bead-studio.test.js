@@ -110,6 +110,25 @@ test('相近的奶油色主体不会随浅色背景一起被删除', () => {
   assert.notEqual(art.cells[4 * 8 + 4], 0)
 })
 
+test('像素转图剔除分离的噪点，保留心形、轮廓与眼睛', () => {
+  const width = 120
+  const rgba = new Uint8ClampedArray(width * width * 4).fill(255)
+  const draw = (x, y, rgb) => rgba.set([...rgb, 255], (y * width + x) * 4)
+  const outline = [27, 25, 34], orange = [249, 148, 66], red = [235, 68, 76]
+  for (let y = 45; y < 94; y++) for (let x = 33; x < 88; x++) {
+    draw(x, y, x === 33 || x === 87 || y === 45 || y === 93 || y === 60 && (x === 48 || x === 74) ? outline : orange)
+  }
+  for (let dy = 0; dy < 5; dy++) for (let dx = 0; dx < 7; dx++) {
+    if (dy === 0 && (dx === 0 || dx === 3 || dx === 6) || dy > 2 && Math.abs(dx - 3) > 5 - dy) continue
+    draw(55 + dx, 28 + dy, red)
+  }
+  const convert = () => sampleBeadPhoto(prepareBeadPhoto(rgba, width, width), 96, 82, 'portrait', 50, false, 'pixel').cells
+  const clean = convert()
+  draw(9, 9, outline); draw(10, 9, outline); draw(112, 109, red)
+  assert.deepEqual(convert(), clean)
+  assert.ok(clean.includes(1) && clean.includes(5) && clean.includes(6))
+})
+
 test('同色整张图片和自带透明边的图都能保住主体', () => {
   const width = 32
   const rgba = new Uint8ClampedArray(width * width * 4).fill(255)

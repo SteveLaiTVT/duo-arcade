@@ -94,8 +94,39 @@ function groupIsolatedColors(cells, size) {
       original[i - size], original[i + size]]
     if (neighbors.includes(original[i])) continue
     const matching = neighbors.find(color => color && color !== ink && neighbors.filter(other => other === color).length >= 3)
-    if (matching) cells[i] = matching
+    // Merge weak color flecks while keeping deliberate high-contrast details.
+    if (matching && distance(...photoRGB[original[i]], photoRGB[matching]) <= 10000) cells[i] = matching
   }
+}
+
+function detachedSpecks(cells, width, height, matte, limit) {
+  if (limit < 1 || !matte && cells.every(Boolean)) return null
+  const visited = new Uint8Array(cells.length)
+  const queue = new Int32Array(cells.length)
+  let largest = 0, specks = null
+  for (let seed = 0; seed < cells.length; seed++) {
+    if (visited[seed] || !cells[seed] || matte?.[seed]) continue
+    let tail = 1
+    queue[0] = seed
+    visited[seed] = 1
+    for (let head = 0; head < tail; head++) {
+      const i = queue[head], x = i % width, y = Math.floor(i / width)
+      for (let row = Math.max(0, y - 1); row <= Math.min(height - 1, y + 1); row++) {
+        for (let col = Math.max(0, x - 1); col <= Math.min(width - 1, x + 1); col++) {
+          const next = row * width + col
+          if (visited[next] || !cells[next] || matte?.[next]) continue
+          visited[next] = 1
+          queue[tail++] = next
+        }
+      }
+    }
+    largest = Math.max(largest, tail)
+    if (tail <= limit) {
+      specks ??= new Uint8Array(cells.length)
+      for (let i = 0; i < tail; i++) specks[queue[i]] = 1
+    }
+  }
+  return largest >= limit * 8 ? specks : null
 }
 
 export function quantizePhoto(rgba, size, fidelity) {
@@ -191,13 +222,13 @@ function joinFaintStrokes(cells, hints, size) {
   }
 }
 
-function subjectBounds({ width, swatches }, crop, matte) {
+function subjectBounds({ width, swatches }, crop, matte, specks) {
   const [left, top, w, h] = crop
   let x0 = w, x1 = -1, y0 = h, y1 = -1
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y + top) * width + left + x
-      if (!swatches[i] || matte?.[i]) continue
+      if (!swatches[i] || matte?.[i] || specks?.[i]) continue
       x0 = Math.min(x0, x); x1 = Math.max(x1, x)
       y0 = Math.min(y0, y); y1 = Math.max(y1, y)
     }
@@ -224,7 +255,10 @@ export function sampleBeadPhoto(photo, size, fidelity, view = 'full', split = 50
   const matte = keepBackground ? null : photo.matte
   const portrait = !selection && (view === 'left' || view === 'right' || view === 'portrait')
   const crop = selection ? cropBounds(width, height, selection) : photoCrop(width, height, view, split)
-  const [left, top, cropW, cropH] = portrait ? subjectBounds(photo, crop, matte) : crop
+  const cleanPixelArt = look === 'pixel' && !keepBackground
+  const sourceCellArea = (Math.max(crop[2], crop[3]) / size) ** 2
+  const specks = cleanPixelArt ? detachedSpecks(swatches, width, height, matte, Math.floor(sourceCellArea * 1.4)) : null
+  const [left, top, cropW, cropH] = portrait ? subjectBounds(photo, crop, matte, specks) : crop
   const margin = portrait ? Math.max(1, Math.round(size * .045)) : 0
   const extent = Math.max(cropW, cropH) * size / (size - margin * 2)
   const unit = extent / size
@@ -247,7 +281,7 @@ export function sampleBeadPhoto(photo, size, fidelity, view = 'full', split = 50
         const start = (topPixel + y) * width + leftPixel
         for (let x = 0; x < xWeights.length; x++) {
           const i = start + x
-          if (!swatches[i] || matte?.[i]) continue
+          if (!swatches[i] || matte?.[i] || specks?.[i]) continue
           const weight = xWeights[x] * yWeights[y]
           count += weight
           if (lineArt) votes[swatches[i]] += weight
@@ -278,6 +312,10 @@ export function sampleBeadPhoto(photo, size, fidelity, view = 'full', split = 50
     }
   }
   if (hasInk) joinFaintStrokes(cells, faintStrokes, size)
+  if (cleanPixelArt) {
+    const scattered = detachedSpecks(cells, size, size, null, 2)
+    if (scattered) for (let i = 0; i < cells.length; i++) if (scattered[i]) cells[i] = 0
+  }
   return { ...limitColors(cells, size, fidelity, hasInk, look), removedBackground: Boolean(matte) }
 }
 

@@ -7,4 +7,7 @@ services:
       - ARCADE_PASSWORD
       - MINIMAX_API_KEY
       - MINIMAX_REGION
+      - OPENAI_API_KEY
+      - OPENAI_IMAGE_MODEL
+      - BEADS_IMAGE_PROVIDER
     restart: unless-stopped
