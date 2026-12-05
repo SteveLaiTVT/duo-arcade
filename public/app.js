@@ -1,4 +1,6 @@
 import { games, gameById, kindName, patterns, beadColors } from './games.js'
+import { beadArtwork, beadPattern } from './bead-art.js'
+import { mountBeadStudio } from './bead-studio.js'
 import { createGame, applyInput, tick, clamp } from './engine.js'
 import { icon, installIcons, pixelWord } from './icons.js'
 import { draw, pointerPosition } from './render.js'
@@ -12,7 +14,7 @@ import { request, RoomConnection } from './connection.js'
 
 installIcons()
 const $=s=>document.querySelector(s)
-const lobby=$('#lobby'), stage=$('#stage'), dialog=$('#dialog'), content=$('#dialog-content')
+const lobby=$('#lobby'), stage=$('#stage'), studio=$('#bead-studio'), dialog=$('#dialog'), content=$('#dialog-content')
 const escapeHTML=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 function saved(store,key,fallback){try{return JSON.parse(window[store].getItem(key))??fallback}catch{return fallback}}
 function save(store,key,value){try{if(value===null)window[store].removeItem(key);else window[store].setItem(key,JSON.stringify(value))}catch{}}
@@ -20,6 +22,7 @@ const oldFavs=saved('localStorage','duo.favorites',[])
 const favorites=new Set(Array.isArray(oldFavs)?oldFavs.filter(id=>Object.hasOwn(gameById,id)):[])
 let soundOn=saved('localStorage','duo.sound',true), audioCtx
 let featured=0,view='lobby',filter='all',modal='',modalGame=null,room=null,run=null,toastTimer
+let disposeStudio
 let config=null, pendingConfig=null
 function getConfig(){
   if(config)return Promise.resolve(config)
@@ -102,9 +105,40 @@ function renderLibrary(){
   }).join('')||'<div class="empty">'+icon('heart')+'<p>'+(favorites.size?'这个分类还没有收藏的卡带。':'点卡带上的爱心，把想玩的游戏收在这里。')+'</p><button data-all="1">回游戏大厅</button></div>'
 }
 function setView(next){
+  clearStudio()
   document.body.classList.remove('playing')
   view=next;filter='all';lobby.hidden=false;stage.hidden=true;stage.innerHTML='';stage.classList.remove('expanded')
   $('#join').hidden=false;document.title='双人街机厅 · Duo Arcade';renderLibrary();window.scrollTo(0,0)
+}
+function clearStudio(){
+  disposeStudio?.()
+  disposeStudio=undefined
+  studio.hidden=true
+  const url=new URL(location.href)
+  if(url.searchParams.get('studio')==='beads'){
+    url.searchParams.delete('studio')
+    history.replaceState(null,'',url)
+  }
+}
+function openBeadStudio(work){
+  closeModal()
+  release()
+  if(document.fullscreenElement===stage)document.exitFullscreen?.().catch(()=>{})
+  lobby.hidden=true;stage.hidden=true;studio.hidden=false;$('#join').hidden=true
+  document.title='拼豆工坊 · 双人街机厅'
+  if(!run){
+    const url=new URL(location.href)
+    url.searchParams.set('studio','beads')
+    history.replaceState(null,'',url)
+  }
+  disposeStudio=mountBeadStudio(studio,{work,getConfig,onClose:()=>{
+    if(run){
+      clearStudio();stage.hidden=false;document.title=gameById[run.id].name+' · 双人街机厅'
+      stage.querySelector('[data-stage=studio]')?.focus({preventScroll:true})
+      window.scrollTo(0,0)
+    }else setView(view)
+  }})
+  window.scrollTo(0,0)
 }
 function goView(next){
   if(run||room){askLeave(next);return}
@@ -136,7 +170,9 @@ function openGame(g){
   if(g.id==='hunt')preloadHuntArt()
   beep(440)
   const locked=config?.locked
-  showModal('game',g.name,'<div class="modal-cover"><img src="/art/'+g.cover+'.webp" alt=""><span>'+g.en+'</span></div><p>'+g.intro+'</p><div class="status-line">'+kindName[g.kind]+' · '+g.goal+'</div>'+(locked?passwordField():'')+'<div class="form-error" role="alert"></div><div class="modal-actions">'+cmd('create','创建房间','people','primary')+(g.id==='hunt'?'':cmd('practice','单人练习','pad'))+'</div><button class="low-action" data-act="rules">查看玩法说明</button>',g)
+  const beads=g.id==='beads'
+  const create=cmd('create','创建房间','people',beads?'secondary':'primary')
+  showModal('game',g.name,'<div class="modal-cover"><img src="/art/'+g.cover+'.webp" alt=""><span>'+g.en+'</span></div><p>'+g.intro+'</p><div class="status-line">'+kindName[g.kind]+' · '+g.goal+'</div>'+(locked?passwordField():'')+'<div class="form-error" role="alert"></div><div class="modal-actions">'+(beads?cmd('studio','照片创作','gem','primary'):'')+create+(g.id==='hunt'?'':cmd('practice','单人练习','pad'))+'</div><button class="low-action" data-act="rules">查看玩法说明</button>',g)
 }
 function passwordField(){return '<label class="field">双人口令<input id="pass" type="password" maxlength="256" autocomplete="off" placeholder="输入服务器设置的口令"></label>'}
 function rules(g){
@@ -250,6 +286,7 @@ content.addEventListener('click',e=>{
   if(act==='close'||act==='stay')dismiss()
   if(act==='select')openGame(g)
   if(act==='rules')rules(g)
+  if(act==='studio')openBeadStudio()
   if(act==='practice')startPractice(g.id)
   if(act==='create')enterRoom(g)
   if(act==='copylink'&&room)copyText(invitation(room.ticket.code),b)
@@ -266,9 +303,9 @@ function makeRun(id,seat,round,state,practice){
   const g=gameById[id]
   if(document.fullscreenElement && document.fullscreenElement!==stage)document.exitFullscreen?.().catch(()=>{})
   run={id,seat,round,state,practice,phase:'playing',players:[],color:1,power:.72,aim:null,lastEvent:-1,previous:null,snapAt:0,bot:{next:0},acc:0,stamp:performance.now(),overlayKey:'',beadHover:-1}
-  keys.clear();lobby.hidden=true;stage.hidden=false;stage.dataset.game=id;$('#join').hidden=true
+  keys.clear();lobby.hidden=true;stage.hidden=Boolean(disposeStudio);stage.dataset.game=id;$('#join').hidden=true
   document.body.classList.add('playing')
-  document.title=g.name+' · 双人街机厅'
+  if(!disposeStudio)document.title=g.name+' · 双人街机厅'
   const hud = id === 'carry' ? carryHeader() : id === 'hunt' ? huntHeader() : `<div class="game-hud"><span class="player"><b>P1</b> ${seat === 0 ? '你' : '搭档'}</span><strong class="score" id="score"></strong><span class="player p2">${practice ? '电脑搭档' : seat === 1 ? '你' : '搭档'} <b>P2</b></span></div>`
   const bar = id === 'carry' ? carryConsole(seat, practice) : id === 'hunt' ? huntConsole() : `<div class="game-bar"><span class="game-note" id="game-note"></span><div class="game-controls" id="controls">${controls(id)}</div></div>`
   const [left, right] = padMarkup(id)
@@ -309,10 +346,17 @@ function makeRun(id,seat,round,state,practice){
   updateHUD()
 }
 const colorNames=['橡皮','莓红','浅粉','奶油白','薄荷绿','丁香紫','蜂蜜黄']
+function beadSwatches(palette, target, active, custom){
+  const colors=custom?[...new Set(target)].filter(Boolean).sort((a,b)=>a-b):[1,2,3,4,5,6]
+  return [...colors,0].map(i=>{
+    const name=i===0||!custom?colorNames[i]:'颜色 '+i
+    return `<button data-color="${i}" class="swatch${i===0?' erase':''}${i===active?' active':''}" style="--swatch:${palette[i]}" title="${name}" aria-label="${name}" aria-pressed="${i===active}">${i===0?icon('eraser'):''}</button>`
+  }).join('')
+}
 function controls(id){
   if(id==='pool')return '<label class="power">力度<input id="strength" type="range" min="0" max="100" value="72" aria-label="出杆力度"></label><button data-stage="shoot" class="control-btn hot">'+icon('target')+'出杆</button>'
   if(id==='tops')return '<button data-stage="dash" class="control-btn hot">'+icon('bolt')+'冲刺</button>'
-  if(id==='beads')return '<div class="palette" aria-label="豆子颜色">'+[1,2,3,4,5,6,0].map(i=>'<button data-color="'+i+'" class="swatch '+(i===0?'erase':'')+(i===1?' active':'')+'" style="--swatch:'+beadColors[i]+'" title="'+colorNames[i]+'" aria-label="'+colorNames[i]+'" aria-pressed="'+(i===1)+'">'+(i===0?icon('eraser'):'')+'</button>').join('')+'</div>'
+  if(id==='beads')return '<div class="palette" aria-label="豆子颜色"></div>'
   return ''
 }
 function visualState(r,now){
@@ -351,7 +395,19 @@ function updateHUD(){
   if(s.id==='hockey')message=s.serve>0?(s.message?s.message+' · 准备开球':'准备开球'):'抢七分 · '+(r.seat?'守住右侧球门':'守住左侧球门')
   if(s.id==='pool'){message=s.moving?'球在滚动…':ownTurn?'轮到你出杆':'搭档正在瞄准';$('[data-stage=shoot]').disabled=!ownTurn||s.moving||r.phase!=='playing'}
   if(s.id==='tops'){const p=s.tops[r.seat];message='旋力 '+Math.ceil(p.energy)+'% · '+(p.cooldown>0?'冲刺冷却 '+p.cooldown.toFixed(1)+' 秒':'冲刺就绪');$('[data-stage=dash]').disabled=p.cooldown>0||s.freeze>0||r.phase!=='playing'}
-  if(s.id==='beads'){headline=s.correct+' / '+patterns[s.pattern].cells.filter(Boolean).length;message='图样 '+(s.pattern+1)+' / '+patterns.length+' · '+patterns[s.pattern].name+' · '+colorNames[r.color]}
+  if(s.id==='beads'){
+    const pattern=beadPattern(s),palette=s.customPalette||beadColors
+    const swatchesKey=s.customTarget?palette.join('|')+':'+Array.from(new Set(pattern.cells)).sort().join(','):'default'
+    if(r.swatchesKey!==swatchesKey){
+      r.swatchesKey=swatchesKey
+      if(r.color&&s.customTarget&&!pattern.cells.includes(r.color))r.color=pattern.cells.find(Boolean)||0
+      if(!s.customTarget&&r.color>=beadColors.length)r.color=1
+      $('.palette').innerHTML=beadSwatches(palette,pattern.cells,r.color,Boolean(s.customTarget))
+    }
+    headline=s.correct+' / '+s.totalTarget
+    const color=r.color===0||!s.customPalette?colorNames[r.color]:'颜色 '+r.color
+    message=(s.customTarget?'':('图样 '+(s.pattern+1)+' / '+patterns.length+' · '))+pattern.name+' · '+color
+  }
   stage.dataset.phase=r.phase
   if(r.updateSpecial){
     r.updateSpecial(s,r.phase)
@@ -374,9 +430,10 @@ function updateHUD(){
       return
     }
     title=s.result==='team'?'作品完成！':s.result===r.seat?'你赢了！':'搭档赢了！'
-    sub=s.id==='beads'?'你们一起完成了「'+patterns[s.pattern].name+'」。':'最终比分　'+headline
+    sub=s.id==='beads'?'你们一起完成了「'+beadPattern(s).name+'」。':'最终比分　'+headline
     if(!r.practice&&otherVote&&!myVote)sub+=' 搭档想再来一局。'
     btn='<button class="btn primary" data-stage="replay" '+(myVote?'disabled':'')+'>'+icon('replay')+(myVote?'等待搭档确认':s.id==='beads'?'下一张图样':'再来一局')+'</button>'
+    if(s.id==='beads')btn='<div class="bead-finish-actions"><button class="btn secondary" data-stage="studio">'+icon('gem')+'装裱作品</button>'+btn+'</div>'
   }else{
     title=r.phase==='reconnecting'?'正在重新连接':'搭档正在重连'
     sub='对局已暂停，连接恢复后会从这里继续。'
@@ -419,6 +476,8 @@ stage.addEventListener('click',async e=>{
       await stage.requestFullscreen()
       if(matchMedia('(pointer: coarse)').matches) await screen.orientation?.lock?.('landscape').catch(()=>{})
     }catch{stage.classList.add('expanded')}
+  }else if(act==='studio'&&run.id==='beads'&&run.phase==='finished'){
+    openBeadStudio(beadArtwork(run.state))
   }else if(act==='replay'){
     if(run.practice)startPractice(run.id,run.round+1,run.state)
     else{b.disabled=true;try{await room.replay()}catch{b.disabled=false;toast('未能确认，请再试一次')}}
@@ -434,9 +493,10 @@ function bindBoard(){
       run.aim=Math.atan2(y-s.balls[0].y,x-s.balls[0].x);move({type:'aim',angle:run.aim})
     }
     if(run.id==='beads'){
-      const b=l.board, col=Math.floor((x-b.x)/b.cell),row=Math.floor((y-b.y)/b.cell)
-      if(col<0||col>=12||row<0||row>=12)return
-      const index=row*12+col
+      const b=l.board,size=s.gridSize||12,cell=b.cell*12/size
+      const col=Math.floor((x-b.x)/cell),row=Math.floor((y-b.y)/cell)
+      if(col<0||col>=size||row<0||row>=size)return
+      const index=row*size+col
       if(run.beadHover===index)return
       run.beadHover=index;move({type:'bead',index,color:run.color})
     }
@@ -531,7 +591,9 @@ function frame(now){
   requestAnimationFrame(frame)
 }
 requestAnimationFrame(frame)
-const invite=new URL(location.href).searchParams.get('room')?.trim().toUpperCase()
+const params=new URL(location.href).searchParams
+const invite=params.get('room')?.trim().toUpperCase()
 const previous=saved('sessionStorage','duo.seat',null)
-if(previous?.token&&Object.hasOwn(gameById,previous.game)&&(!invite||invite===previous.code))startRoom(previous)
+if(!invite&&params.get('studio')==='beads')openBeadStudio()
+else if(previous?.token&&Object.hasOwn(gameById,previous.game)&&(!invite||invite===previous.code))startRoom(previous)
 else if(invite)getConfig().finally(()=>joinForm(invite.slice(0,6)))

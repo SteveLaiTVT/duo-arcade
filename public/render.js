@@ -1,5 +1,5 @@
 import { board, H, pockets, W } from './engine.js'
-import { beadColors, patterns } from './games.js'
+import { beadArtwork, beadPattern } from './bead-art.js'
 import { drawCarry } from './carry-scene.js'
 import { drawHunt } from './hunt-scene.js'
 
@@ -134,7 +134,8 @@ export function pointerPosition(canvas, id, event) {
   return { x:(event.clientX-r.left-(r.width-l.width*scale)/2)/scale, y:(event.clientY-r.top-(r.height-l.height*scale)/2)/scale, layout:l }
 }
 function beads(c,s,l) {
-  const pat=patterns[s.pattern], ref=l.ref, b=l.board
+  const pat=beadPattern(s), {size,palette}=beadArtwork(s)
+  const ref={...l.ref,cell:l.ref.cell*12/size}, b={...l.board,cell:l.board.cell*12/size}
   box(c,0,0,l.width,l.height,gradient(c,0,l.height,'#29263c','#201e30'))
   for(let x=8;x<l.width;x+=15)for(let y=8;y<l.height;y+=15)box(c,x,y,1.4,1.4,'#cdc2e132')
   if(!l.mobile){
@@ -142,22 +143,22 @@ function beads(c,s,l) {
   }else{
     label(c,pat.name,169,52,26,'#f9e1ef','left');label(c,'参考左图，在下方豆板拼出图案',167,91,16,'#c8c0d6','left')
   }
-  box(c,ref.x-5,ref.y-5,ref.cell*12+10,ref.cell*12+10,'#201d2c',6)
-  for(let i=0;i<144;i++){
-    const x=ref.x+(i%12)*ref.cell,y=ref.y+Math.floor(i/12)*ref.cell
-    box(c,x+.5,y+.5,ref.cell-1,ref.cell-1,pat.cells[i]?beadColors[pat.cells[i]]:'#363448',1)
+  box(c,ref.x-5,ref.y-5,ref.cell*size+10,ref.cell*size+10,'#201d2c',6)
+  for(let i=0;i<pat.cells.length;i++){
+    const x=ref.x+(i%size)*ref.cell,y=ref.y+Math.floor(i/size)*ref.cell
+    box(c,x+.5,y+.5,ref.cell-1,ref.cell-1,pat.cells[i]?palette[pat.cells[i]]:'#363448',1)
   }
-  box(c,b.x-12,b.y-12,b.cell*12+24,b.cell*12+24,'#6c637c',12)
-  box(c,b.x-7,b.y-7,b.cell*12+14,b.cell*12+14,'#d0c1d3',8)
-  for(let i=0;i<144;i++){
-    const x=b.x+(i%12+.5)*b.cell,y=b.y+(Math.floor(i/12)+.5)*b.cell,color=s.cells[i]
+  box(c,b.x-12,b.y-12,b.cell*size+24,b.cell*size+24,'#6c637c',12)
+  box(c,b.x-7,b.y-7,b.cell*size+14,b.cell*size+14,'#d0c1d3',8)
+  for(let i=0;i<pat.cells.length;i++){
+    const x=b.x+(i%size+.5)*b.cell,y=b.y+(Math.floor(i/size)+.5)*b.cell,color=s.cells[i]
     if(pat.cells[i])box(c,x-b.cell/2+.6,y-b.cell/2+.6,b.cell-1.2,b.cell-1.2,'#e9dfe9',3)
-    if(!color){circle(c,x,y,pat.cells[i]?3.3:2.4,pat.cells[i]?'#918499':'#afa0b4');continue}
-    circle(c,x,y+1.6,b.cell*.42,'#735a73');circle(c,x,y,b.cell*.41,beadColors[color])
+    if(!color){circle(c,x,y,b.cell*(pat.cells[i] ? .11 : .08),pat.cells[i]?'#918499':'#afa0b4');continue}
+    circle(c,x,y+b.cell*.055,b.cell*.42,'#735a73');circle(c,x,y,b.cell*.41,palette[color])
     circle(c,x,y+1,b.cell*.145,'#785e76');circle(c,x-1,y-1,b.cell*.11,'#aa8fa6')
     if(color!==pat.cells[i])circle(c,x,y,b.cell*.44,null,'#903e68',1.6)
   }
-  for(const [i,k] of s.marks.entries())if(k>=0){const x=b.x+k%12*b.cell,y=b.y+Math.floor(k/12)*b.cell;c.strokeStyle=i?'#953d69':'#25768d';c.lineWidth=2;c.strokeRect(x+1,y+1,b.cell-2,b.cell-2)}
+  for(const [i,k] of s.marks.entries())if(k>=0){const x=b.x+k%size*b.cell,y=b.y+Math.floor(k/size)*b.cell;c.strokeStyle=i?'#953d69':'#25768d';c.lineWidth=2;c.strokeRect(x+1,y+1,b.cell-2,b.cell-2)}
 }
 export function draw(canvas,s,seat,ui={}) {
   const l=canvasLayout(canvas,s.id),rect=canvas.getBoundingClientRect()
