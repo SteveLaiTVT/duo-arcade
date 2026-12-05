@@ -104,9 +104,12 @@ export function setBeadReference(s, { size, palette, target }) {
   Object.assign(s, {
     gridSize: size, customPalette: palette.slice(), customTarget: target.slice(),
     cells: Array(target.length).fill(0), totalTarget, correct: 0, marks: [-1, -1], placed: [0, 0],
-    result: null, react: null, signatures: ['', '']
+    result: null, react: null, signatures: ['', ''], finish: 'raw'
   })
-  if (s.workshop) s.referenceVersion = (s.referenceVersion ?? 0) + 1
+  if (s.workshop) {
+    s.referenceVersion = (s.referenceVersion ?? 0) + 1
+    s.starterReference = false
+  }
   return true
 }
 

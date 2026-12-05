@@ -10,4 +10,8 @@ services:
       - OPENAI_API_KEY
       - OPENAI_IMAGE_MODEL
       - BEADS_IMAGE_PROVIDER
+    volumes:
+      - arcade-data:/app/data
     restart: unless-stopped
+volumes:
+  arcade-data:

@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
+import { on, once } from 'node:events'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WebSocket } from 'ws'
 import { makeArcade } from '../server/index.js'
 import { patterns } from '../public/games.js'
 
@@ -30,8 +34,101 @@ async function host(t,opts={}){
     }
     return {until,stop}
   }
-  return {base,post,open}
+  return {base,post,open,close:arcade.close}
 }
+
+async function openSocket(t, base, player) {
+  const ws = new WebSocket(base.replace(/^http/, 'ws') + '/api/rooms/' + player.code + '/socket',
+    { headers: { Authorization: 'Bearer ' + player.token } })
+  const frames = on(ws, 'message', { signal: AbortSignal.timeout(7000) })
+  t.after(() => ws.terminate())
+  await once(ws, 'open')
+  return {
+    send: frame => ws.send(JSON.stringify(frame)),
+    stop: () => ws.terminate(),
+    async until(check) {
+      while (true) {
+        const { value } = await frames.next()
+        const frame = JSON.parse(value[0].toString())
+        if (check(frame)) return frame
+      }
+    }
+  }
+}
+
+test('WebSocket 鉴权、保存当前拼豆进度、断开重连和跨服务重启恢复', async t => {
+  const snapshotDir = await mkdtemp(join(tmpdir(), 'duo-snapshot-test-'))
+  t.after(() => rm(snapshotDir, { recursive: true, force: true }))
+  const firstServer = makeArcade({ password: 'pair-test', snapshotDir })
+  firstServer.server.listen(0, '127.0.0.1')
+  await once(firstServer.server, 'listening')
+  t.after(() => firstServer.close())
+  const base = 'http://127.0.0.1:' + firstServer.server.address().port
+  const post = async (host, path, data, token) => {
+    const headers = { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }
+    const response = await fetch(host + path, { method: 'POST', headers, body: JSON.stringify(data) })
+    assert.ok(response.ok, 'HTTP ' + response.status)
+    return response.json()
+  }
+  const room = await post(base, '/api/rooms', { game: 'beads', beadWorkshop: true, password: 'pair-test' })
+  assert.equal(room.webSocket, true)
+  const path = '/api/rooms/' + room.code
+  const unauthorized = new WebSocket(base.replace(/^http/, 'ws') + path + '/socket')
+  const [error] = await once(unauthorized, 'error')
+  assert.match(error.message, /403/)
+  const guest = await post(base, path + '/join', { password: 'pair-test' })
+  let a = await openSocket(t, base, room)
+  const b = await openSocket(t, base, guest)
+  const playing = await a.until(frame => frame.phase === 'playing')
+  const target = playing.state.customTarget
+  const one = target.findIndex(Boolean)
+  const two = target.findIndex((color, index) => index > one && color)
+  const referenceVersion = playing.state.referenceVersion
+  const input = (index, seq) => ({
+    type: 'input', round: playing.round,
+    events: [{ type: 'bead', index, color: target[index], seq, referenceVersion }]
+  })
+  a.send(input(one, 1))
+  await b.until(frame => frame.state?.cells[one] === target[one])
+  a.send({ type: 'save', requestId: 41, round: playing.round, referenceVersion })
+  a.send(input(two, 2))
+  const saved = await a.until(frame => frame.type === 'saved')
+  assert.equal(saved.requestId, 41)
+  assert.equal(saved.artwork.cells[one], target[one])
+  assert.equal(saved.artwork.cells[two], 0)
+  await b.until(frame => frame.state?.cells[two] === target[two] && frame.savedAt === saved.savedAt)
+  a.stop()
+  await b.until(frame => frame.phase === 'paused')
+  a = await openSocket(t, base, room)
+  const resumed = await a.until(frame => frame.phase === 'playing')
+  assert.equal(resumed.players[0].ack, 2)
+  const duplicate = input(two, 2)
+  duplicate.events[0].color = 0
+  a.send(duplicate)
+  a.send(input(two, 3))
+  await a.until(frame => frame.type === 'ack' && frame.ack === 3)
+  const current = await a.until(frame => frame.phase === 'playing' && frame.players[0].ack === 3)
+  assert.equal(current.state.placed[0], 2)
+  assert.equal(current.state.cells[two], target[two])
+  await post(base, path + '/leave', {}, room.token)
+  await b.until(frame => frame.type === 'closed')
+  await firstServer.close()
+
+  const restart = await host(t, { password: 'pair-test', snapshotDir })
+  const expired = new WebSocket(restart.base.replace(/^http/, 'ws') + path + '/socket',
+    { headers: { Authorization: 'Bearer ' + room.token } })
+  const [expiredError] = await once(expired, 'error')
+  assert.match(expiredError.message, /410/)
+  const firstRestored = await post(restart.base, path + '/join', { password: 'pair-test' })
+  const secondRestored = await post(restart.base, path + '/join', { password: 'pair-test' })
+  const restoredA = await openSocket(t, restart.base, firstRestored)
+  await openSocket(t, restart.base, secondRestored)
+  const restored = await restoredA.until(frame => frame.phase === 'playing')
+  assert.equal(restored.savedAt, saved.savedAt)
+  assert.equal(restored.state.cells[one], target[one])
+  assert.equal(restored.state.cells[two], target[two])
+  assert.equal(restored.players[0].ack, 0)
+})
 
 test('双人独立凭证、排他座位、共同完成、双人重开、断线暂停和恢复',async t=>{
   const {post,open}=await host(t)
@@ -61,7 +158,165 @@ test('双人独立凭证、排他座位、共同完成、双人重开、断线�
   assert.equal((await b.until(f=>f.phase==='playing')).round,2)
   await post(path+'leave',{},second.token)
   assert.equal((await a.until(f=>f.type==='closed')).type,'closed')
-  assert.equal((await post(path+'join',{})).status,404)
+  const rejoined = await post(path+'join',{})
+  assert.equal(rejoined.status, 201)
+  assert.equal(rejoined.value.code, first.code)
+})
+
+test('拼豆房间自动保存每张图的独立进度、签名与烫豆效果', async t => {
+  const snapshotDir = await mkdtemp(join(tmpdir(), 'duo-room-sessions-'))
+  t.after(() => rm(snapshotDir, { recursive: true, force: true }))
+  const server = await host(t, { snapshotDir })
+  const first = (await server.post('/api/rooms', { game: 'beads', beadWorkshop: true })).value
+  assert.equal(first.beadSessions, true)
+  const path = '/api/rooms/' + first.code + '/'
+  const second = (await server.post(path + 'join', {})).value
+  const a = await openSocket(t, server.base, first)
+  const b = await openSocket(t, server.base, second)
+  const initial = await a.until(frame => frame.phase === 'playing')
+  const original = (await server.post(path + 'sessions', {}, first.token)).value.current
+  const index = initial.state.customTarget.findIndex(Boolean)
+  const originalColor = initial.state.customTarget[index]
+  const version = initial.state.referenceVersion
+  const input = (seq, index, color, referenceVersion) => ({
+    type: 'input', round: 1, events: [{ type: 'bead', index, color, referenceVersion, seq }]
+  })
+  a.send(input(1, index, originalColor, version))
+  await a.until(frame => frame.type === 'ack' && frame.ack === 1)
+  const target = Array(96 * 96).fill(0)
+  target[12] = 1
+  target[13] = 2
+  a.send({ type: 'session', requestId: 1, round: 1, referenceVersion: version,
+    reference: { title: '草帽搭档', size: 96, palette: ['#000000', '#ffa155', '#fff2cf'], target } })
+  const changed = await b.until(frame => frame.state?.referenceVersion === version + 1)
+  assert.equal(changed.state.cells.every(value => value === 0), true)
+  const secondWork = (await a.until(frame => frame.type === 'beadReply' && frame.requestId === 1)).id
+  b.send(input(1, 12, 1, version + 1))
+  a.send(input(2, 13, 2, version + 1))
+  await b.until(frame => frame.phase === 'finished')
+  a.send({ type: 'finish', requestId: 2, round: 1, referenceVersion: version + 1, value: 'glitter' })
+  await a.until(frame => frame.type === 'beadReply' && frame.requestId === 2)
+  await server.post(path + 'sign', { round: 1, referenceVersion: version + 1, value: '小橘' }, first.token)
+  await server.post(path + 'sign', { round: 1, referenceVersion: version + 1, value: '奶油' }, second.token)
+  const works = (await server.post(path + 'sessions', {}, second.token)).value
+  assert.equal(works.current.id, secondWork)
+  assert.equal(works.current.correct, 2)
+  assert.equal(works.current.title, '草帽搭档')
+  assert.equal(works.works[0].id, original.id)
+  assert.equal(works.works[0].correct, 1)
+  assert.equal(works.works[0].preview.length, 256)
+  await server.post(path + 'replay', { round: 1, referenceVersion: version + 1 }, first.token)
+
+  const switched = await server.post(path + 'session', { round: 1, referenceVersion: version + 1, id: original.id }, second.token)
+  assert.equal(switched.status, 200)
+  b.send(input(2, index, 0, version))
+  await b.until(frame => frame.type === 'ack' && frame.ack === 2)
+  const resumed = await a.until(frame => frame.state?.referenceVersion === version + 2 && frame.players[1].ack === 2)
+  assert.equal(resumed.state.cells[index], originalColor)
+  assert.equal(resumed.state.result, null)
+  assert.equal(resumed.state.finish, 'raw')
+  assert.ok(resumed.players.every(player => !player.vote))
+
+  await server.post(path + 'leave', {}, second.token)
+  await server.close()
+  const restart = await host(t, { snapshotDir })
+  const restored = (await restart.post(path + 'join', {})).value
+  const socket = await openSocket(t, restart.base, restored)
+  const frame = await socket.until(event => event.type === 'state')
+  assert.equal(frame.state.cells[index], originalColor)
+  assert.equal(frame.state.referenceVersion, version + 2)
+  socket.send({ type: 'session', requestId: 3, round: 1, referenceVersion: version + 2, id: secondWork })
+  const finished = await socket.until(event => event.state?.referenceVersion === version + 3)
+  assert.equal(finished.state.result, 'team')
+  assert.equal(finished.state.finish, 'glitter')
+  assert.deepEqual(finished.state.signatures, ['小橘', '奶油'])
+  assert.equal((await restart.post(path + 'sign', { round: 1, referenceVersion: version + 1, value: '过期签名' }, restored.token)).status, 409)
+})
+
+test('气垫球通过 WebSocket 同步球拍并在重连后继续对局', async t => {
+  const { base, post } = await host(t)
+  const first = (await post('/api/rooms', { game: 'hockey' })).value
+  const second = (await post('/api/rooms/' + first.code + '/join', {})).value
+  assert.ok(first.webSocket && second.webSocket)
+  let a = await openSocket(t, base, first)
+  const b = await openSocket(t, base, second)
+  const start = await b.until(frame => frame.phase === 'playing')
+  const move = (socket, seq, x, y) => socket.send({ type: 'input', round: start.round,
+    events: [{ type: 'target', x, y, seq }] })
+  move(a, 1, 255, 130)
+  await b.until(frame => frame.state?.pads[0].x > start.state.pads[0].x + 10)
+  a.stop()
+  const paused = await b.until(frame => frame.phase === 'paused')
+  assert.equal(paused.state.pads[0].keys, true)
+  a = await openSocket(t, base, first)
+  const resumed = await a.until(frame => frame.phase === 'playing')
+  move(b, 1, 840, 340)
+  await a.until(frame => frame.state?.pads[1].y > resumed.state.pads[1].y + 8)
+  move(a, 2, 170, 360)
+  await b.until(frame => frame.state?.pads[0].y > resumed.state.pads[0].y + 8)
+})
+
+test('只在内置豆板补齐漏豆，换回内置作品后仍能共同保存成品', async t => {
+  const { base, post } = await host(t)
+  const first = (await post('/api/rooms', { game: 'beads', beadWorkshop: true })).value
+  const path = '/api/rooms/' + first.code + '/'
+  const second = (await post(path + 'join', {})).value
+  const a = await openSocket(t, base, first)
+  const b = await openSocket(t, base, second)
+  const initial = await a.until(frame => frame.phase === 'playing')
+  const { customTarget: target, customPalette: palette, referenceVersion: version } = initial.state
+  assert.equal(initial.state.starterReference, true)
+  const index = target.findIndex(Boolean)
+  await post(path + 'input', { round: 1, events: [{ type: 'bead', index, color: target[index], seq: 1, referenceVersion: version }] }, second.token)
+  await a.until(frame => frame.state?.correct === 1)
+  await post(path + 'session', { round: 1, referenceVersion: version,
+    reference: { size: 96, palette, target, starterReference: true } }, first.token)
+  const upload = await b.until(frame => frame.state?.referenceVersion === version + 1)
+  assert.equal(upload.state.starterReference, false)
+  const denied = await post(path + 'starter-fill', { round: 1, referenceVersion: version + 1 }, second.token)
+  assert.equal(denied.status, 409)
+  const { works } = (await post(path + 'sessions', {}, first.token)).value
+  await post(path + 'session', { round: 1, referenceVersion: version + 1, id: works[0].id }, first.token)
+  const restored = await a.until(frame => frame.state?.referenceVersion === version + 2)
+  assert.equal(restored.state.starterReference, true)
+  assert.equal(restored.state.correct, 1)
+
+  a.send({ type: 'starter-fill', requestId: 1, round: 1, referenceVersion: version + 1 })
+  await a.until(frame => frame.type === 'error' && frame.requestId === 1)
+  a.send({ type: 'starter-fill', requestId: 2, round: 1, referenceVersion: version + 2 })
+  const finished = await b.until(frame => frame.phase === 'finished')
+  assert.deepEqual(finished.state.cells, target)
+  assert.deepEqual(finished.state.placed, [finished.state.totalTarget - 1, 1])
+  assert.equal(finished.state.correct, finished.state.totalTarget)
+  a.send({ type: 'save', requestId: 3, round: 1, referenceVersion: version + 2 })
+  const saved = await a.until(frame => frame.type === 'saved' && frame.requestId === 3)
+  assert.deepEqual(saved.artwork.cells, target)
+})
+
+test('旧存档重新按豆板实际内容计算进度与完成状态', async t => {
+  const snapshotDir = await mkdtemp(join(tmpdir(), 'duo-legacy-progress-'))
+  t.after(() => rm(snapshotDir, { recursive: true, force: true }))
+  const { size, palette, rows } = JSON.parse(await readFile(new URL('../public/bead-starter.json', import.meta.url), 'utf8'))
+  const target = Array.from(rows.join(''), color => parseInt(color, 16))
+  const cells = target.slice()
+  const missing = target.findIndex(Boolean)
+  cells[missing] = 0
+  await writeFile(join(snapshotDir, 'ABC234.json'), JSON.stringify({ round: 1, savedAt: 1, state: {
+    id: 'beads', t: 0, workshop: true, gridSize: size, customPalette: palette, customTarget: target,
+    referenceVersion: 1, cells, correct: 999, totalTarget: 999, result: 'team', placed: [0, 0], marks: [-1, -1]
+  } }))
+  const { post, open } = await host(t, { snapshotDir })
+  const path = '/api/rooms/ABC234/'
+  const a = (await post(path + 'join', {})).value
+  await open(a)
+  const b = (await post(path + 'join', {})).value
+  const second = await open(b)
+  const playing = await second.until(frame => frame.phase === 'playing')
+  assert.equal(playing.state.correct, target.filter(Boolean).length - 1)
+  assert.equal(playing.state.starterReference, true)
+  await post(path + 'input', { round: 1, events: [{ type: 'bead', index: missing, color: target[missing], seq: 1, referenceVersion: 1 }] }, b.token)
+  const finished = await second.until(frame => frame.phase === 'finished')
+  assert.equal(finished.state.correct, finished.state.totalTarget)
 })
 
 test('96 格拼豆工坊在两端同步参考图、放豆和各自的签名', async t => {
