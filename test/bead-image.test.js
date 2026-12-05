@@ -9,6 +9,19 @@ test('文字里描述一对草帽猫时选择双头像构图', () => {
   assert.equal(readBeadImageRequest({ prompt: '一只橘猫，有一对细长耳朵' }).pair, false)
 })
 
+test('96 格手机豆板把一对角色生成在同一张方形参考图', async () => {
+  const image = Buffer.from([0xff, 0xd8, 0xff])
+  const generate = miniMaxBeadImage('test-key', 'cn', async (url, options) => {
+    const body = JSON.parse(options.body)
+    assert.deepEqual([body.width, body.height], [768, 768])
+    assert.match(body.prompt, /一整张 96×96 拼豆板/)
+    return Response.json({ data: { image_base64: [image.toString('base64')] }, base_resp: { status_code: 0 } })
+  })
+  const input = readBeadImageRequest({ prompt: '一对戴草帽的小猫', layout: 'board' })
+  const result = await generate(input)
+  assert.deepEqual(result.bytes, image)
+})
+
 test('MiniMax 生图复用双人口令并将参考照片和生成图正确传给两端', async t => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQioAAAAASUVORK5CYII=', 'base64')
   const reference = 'data:image/jpeg;base64,/9j/2Q=='

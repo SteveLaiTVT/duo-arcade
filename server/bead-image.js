@@ -22,15 +22,18 @@ export function readBeadImageRequest(data) {
       throw imageError(400, '无法读取参考照片，请换一张照片。')
     }
   }
+  if (data.layout === 'board') return { prompt, reference, pair: false, layout: 'board' }
   return { prompt, reference, pair: data.pair === true || pairPrompt.test(prompt) }
 }
 
 export function miniMaxBeadImage(key, region, fetchImage = fetch) {
   const origin = region === 'cn' ? 'https://api.minimax.cn' : 'https://api.minimax.io'
-  return async ({ prompt, reference, pair }, signal) => {
+  return async ({ prompt, reference, pair, layout }, signal) => {
     const composition = pair
       ? '画面是横向的两张独立头像。左半张和右半张各居中画一个同样大小的角色，分别完整显示头部、耳朵和帽檐。中间留出约一成画宽的纯色空白，两半都能单独裁成方形头像。'
-      : '主体完整居中，四周留足纯色空白。'
+      : layout === 'board'
+        ? '构图是用于一整张 96×96 拼豆板的方形图案。所有角色组成一个紧凑画面，主体完整居中，四周保留纯色空白。'
+        : '主体完整居中，四周留足纯色空白。'
     const body = {
       model: 'image-01', n: 1, response_format: 'base64',
       width: pair ? 1024 : 768, height: pair ? 512 : 768,

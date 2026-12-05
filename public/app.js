@@ -498,7 +498,7 @@ function bindBoard(){
       if(col<0||col>=size||row<0||row>=size)return
       const index=row*size+col
       if(run.beadHover===index)return
-      run.beadHover=index;move({type:'bead',index,color:run.color})
+      run.beadHover=index;move({type:'bead',index,color:run.color,referenceVersion:s.referenceVersion})
     }
   }
   const point=e=>{const p=pointerPosition(canvas,run.id,e);aim(p.x,p.y,p.layout)}

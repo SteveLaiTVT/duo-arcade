@@ -64,6 +64,52 @@ test('双人独立凭证、排他座位、共同完成、双人重开、断线�
   assert.equal((await post(path+'join',{})).status,404)
 })
 
+test('96 格拼豆工坊在两端同步参考图、放豆和各自的签名', async t => {
+  const { post, open } = await host(t)
+  const first = (await post('/api/rooms', { game: 'beads', beadWorkshop: true })).value
+  assert.equal(first.beadWorkshop, true)
+  const path = '/api/rooms/' + first.code + '/'
+  const a = await open(first)
+  const waiting = await a.until(frame => frame.phase === 'waiting')
+  assert.equal(waiting.state.gridSize, 96)
+  assert.equal(waiting.state.cells.length, 96 * 96)
+  assert.ok(waiting.state.totalTarget > 100)
+  const second = (await post(path + 'join', {})).value
+  const b = await open(second)
+  await Promise.all([a.until(frame => frame.phase === 'playing'), b.until(frame => frame.phase === 'playing')])
+  assert.equal((await post(path + 'sign', { round: 1, value: '早了' }, first.token)).status, 409)
+
+  const target = Array(96 * 96).fill(1)
+  target[0] = 0
+  target[1] = 2
+  const reference = { type: 'customPattern', size: 96, palette: ['#283047', '#f99442', '#ffebbe'], target }
+  const send = (player, ...events) => post(path + 'input', { round: 1, events }, player.token)
+  const version = waiting.state.referenceVersion
+  await send(first, { ...reference, referenceVersion: version, seq: 1 })
+  const changed = frame => frame.state.referenceVersion === version + 1
+  const updates = await Promise.all([a.until(changed), b.until(changed)])
+  assert.deepEqual(updates[1].state.customTarget, target)
+
+  await send(second, { type: 'bead', index: 1, color: 1, referenceVersion: version, seq: 1 },
+    { type: 'bead', index: 1, color: 2, referenceVersion: version + 1, seq: 2 })
+  const both = await b.until(frame => frame.state.placed[1] === 1)
+  assert.equal(both.state.cells[1], 2)
+  const indices = Array.from({ length: target.length - 2 }, (_, i) => i + 2)
+  assert.equal((await send(first, { type: 'beadFill', indices, color: 1, referenceVersion: version + 1, seq: 2 })).status, 200)
+  await Promise.all([a.until(frame => frame.phase === 'finished'), b.until(frame => frame.phase === 'finished')])
+  assert.equal((await post(path + 'sign', { round: 1, value: '小橘' }, first.token)).status, 200)
+  assert.equal((await post(path + 'sign', { round: 1, value: '奶油' }, second.token)).status, 200)
+  const signed = frame => frame.state.signatures[0] === '小橘' && frame.state.signatures[1] === '奶油'
+  await Promise.all([a.until(signed), b.until(signed)])
+
+  await post(path + 'replay', { round: 1 }, first.token)
+  await post(path + 'replay', { round: 1 }, second.token)
+  const replay = await a.until(frame => frame.round === 2)
+  assert.deepEqual(replay.state.customTarget, target)
+  assert.deepEqual(replay.state.signatures, ['', ''])
+  assert.equal((await post(path + 'sign', { round: 1, value: '旧签名' }, first.token)).status, 409)
+})
+
 test('服务口令保护双方，断开的房间过期，静态资源可从首页访问',async t=>{
   const {base,post,open}=await host(t,{password:'pair-test',reconnectMs:100})
   assert.deepEqual(await (await fetch(base+'/api/config')).json(),{locked:true})

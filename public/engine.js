@@ -1,4 +1,4 @@
-import { gameById, patterns } from './games.js'
+import { gameById, patterns, workshopGridSize } from './games.js'
 import { carryInput, createCarry, tickCarry } from './carry.js'
 import { createHunt, huntInput, tickHunt } from './hunt.js'
 
@@ -51,7 +51,8 @@ export function createGame(id, variation = 0, previous = null) {
     totalTarget: patterns[variation % patterns.length].cells.filter(Boolean).length,
     marks: [-1, -1],
     placed: [0, 0],
-    react: null
+    react: null,
+    signatures: ['', '']
   })
   if (id === 'carry') Object.assign(s, createCarry(previous))
   if (id === 'hunt') Object.assign(s, createHunt(variation, previous))
@@ -92,28 +93,33 @@ function steerDirection(p) {
   return [x / scale, y / scale]
 }
 
+export function setBeadReference(s, { size, palette, target }) {
+  const validSize = s.workshop ? size === workshopGridSize : Number.isInteger(size) && size >= 8 && size <= 24
+  if (!validSize || !Array.isArray(palette) || palette.length < 2 || palette.length > 24
+    || palette.some(c => typeof c !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(c))
+    || !Array.isArray(target) || target.length !== size * size
+    || target.some(v => !Number.isInteger(v) || v < 0 || v >= palette.length)) return false
+  const totalTarget = target.filter(Boolean).length
+  if (!totalTarget) return false
+  Object.assign(s, {
+    gridSize: size, customPalette: palette.slice(), customTarget: target.slice(),
+    cells: Array(target.length).fill(0), totalTarget, correct: 0, marks: [-1, -1], placed: [0, 0],
+    result: null, react: null, signatures: ['', '']
+  })
+  if (s.workshop) s.referenceVersion = (s.referenceVersion ?? 0) + 1
+  return true
+}
+
 function beadInput(s, seat, e) {
   if (e.type === 'beadReact' && typeof e.emoji === 'string' && e.emoji.length <= 8) {
     s.react = { seat, emoji: e.emoji, at: s.t }
     announce(s, 'P' + (seat + 1) + ' ' + e.emoji)
     return true
   }
-  if (e.type === 'customPattern' && Number.isInteger(e.size) && e.size >= 8 && e.size <= 24
-      && Array.isArray(e.palette) && e.palette.length >= 2 && e.palette.length <= 24
-      && Array.isArray(e.target) && e.target.length === e.size * e.size) {
-    const count = e.size * e.size
-    const cleanTarget = e.target.map(v => (Number.isInteger(v) && v >= 0 && v < e.palette.length) ? v : 0)
-    const cleanPalette = e.palette.map(c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c : '#283047')
-    s.gridSize = e.size
-    s.customPalette = cleanPalette
-    s.customTarget = cleanTarget
-    s.cells = Array(count).fill(0)
-    s.correct = 0
-    s.totalTarget = cleanTarget.filter(Boolean).length
-    s.marks = [-1, -1]
-    s.placed = [0, 0]
-    s.result = null
-    announce(s, 'P' + (seat + 1) + ' 上传了新像素图样')
+  if (s.workshop && e.referenceVersion !== s.referenceVersion) return false
+  if (e.type === 'customPattern') {
+    if (!setBeadReference(s, e)) return false
+    announce(s, 'P' + (seat + 1) + ' 更换了参考图')
     return true
   }
   const target = s.customTarget || patterns[s.pattern].cells

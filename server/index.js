@@ -1,10 +1,10 @@
 import http from 'node:http'
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { createReadStream, readFileSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createGame, applyInput, tick } from '../public/engine.js'
+import { createGame, applyInput, setBeadReference, tick } from '../public/engine.js'
 import { gameById } from '../public/games.js'
 import { stopCarry } from '../public/carry.js'
 import { huntView, stopHunt } from '../public/hunt.js'
@@ -17,6 +17,8 @@ const seat = () => ({ token: randomBytes(24).toString('base64url'), stream: null
 const connected = room => room.players.every(player => player?.stream)
 const hash = value => createHash('sha256').update(value).digest()
 const problem = (code, message) => Object.assign(new Error(message), { code })
+const { size, palette, rows } = JSON.parse(readFileSync(new URL('../public/bead-starter.json', import.meta.url)))
+const starterReference = { size, palette, target: Array.from(rows.join(''), cell => parseInt(cell, 16)) }
 
 function json(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
@@ -102,7 +104,19 @@ export function makeArcade({ password = '', reconnectMs = 90000, generateBeadIma
     if (passwordHash && (typeof data.password !== 'string' || !timingSafeEqual(hash(data.password), passwordHash))) throw problem(403, '双人口令不正确')
   }
   function ticket(room, i) {
-    return { code: room.code, game: room.game, seat: i, token: room.players[i].token }
+    return { code: room.code, game: room.game, seat: i, token: room.players[i].token,
+      ...(room.state.workshop ? { beadWorkshop: true } : {}) }
+  }
+  function createRoomState(game, variation, previous, workshop) {
+    const state = createGame(game, variation, previous)
+    if (workshop) {
+      state.workshop = true
+      const reference = previous
+        ? { size: previous.gridSize, palette: previous.customPalette, target: previous.customTarget }
+        : starterReference
+      if (!setBeadReference(state, reference)) throw new Error('拼豆参考图无效')
+    }
+    return state
   }
   function stream(room, i, res) {
     const player = room.players[i]
@@ -129,7 +143,7 @@ export function makeArcade({ password = '', reconnectMs = 90000, generateBeadIma
   }
   function restart(room) {
     room.round++
-    room.state = createGame(room.game, room.round - 1, room.state)
+    room.state = createRoomState(room.game, room.round - 1, room.state, room.state.workshop)
     for (const p of room.players) { p.vote = false; p.ack = 0 }
     adjustPhase(room)
   }
@@ -178,15 +192,16 @@ export function makeArcade({ password = '', reconnectMs = 90000, generateBeadIma
         if (rooms.size >= 256) throw problem(503, '房间已满，请稍后再试')
         let code = ''
         do { code = Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join('') } while (rooms.has(code))
-        const room = { code, game: data.game, players: [seat(), null], started: false, phase: 'waiting', round: 1, state: createGame(data.game), dirty: true, lastSent: 0 }
+        const state = createRoomState(data.game, 0, null, data.game === 'beads' && data.beadWorkshop === true)
+        const room = { code, game: data.game, players: [seat(), null], started: false, phase: 'waiting', round: 1, state, dirty: true, lastSent: 0 }
         rooms.set(code, room)
         return json(res, 201, ticket(room, 0))
       }
-      const match = /^\/api\/rooms\/([A-Z2-9]{6})\/(join|stream|input|replay|leave)$/.exec(path)
+      const match = /^\/api\/rooms\/([A-Z2-9]{6})\/(join|stream|input|replay|leave|sign)$/.exec(path)
       if (!match) throw problem(404, '房间不存在')
       const [, code, action] = match
       if (req.method !== (action === 'stream' ? 'GET' : 'POST')) throw problem(405, '请求方式无效')
-      const data = action === 'stream' ? null : await readBody(req)
+      const data = action === 'stream' ? null : await readBody(req, action === 'input' ? 64 * 1024 : undefined)
       if (action === 'join') entrance(req, data)
       const room = rooms.get(code)
       if (!room) throw problem(404, '房间不存在或已关闭，请检查邀请码')
@@ -208,6 +223,13 @@ export function makeArcade({ password = '', reconnectMs = 90000, generateBeadIma
         return json(res, 200, { ok: true })
       }
       const player = room.players[i]
+      if (action === 'sign') {
+        if (room.game !== 'beads' || room.phase !== 'finished' || data.round !== room.round) throw problem(409, '请在本局拼完后签名')
+        if (typeof data.value !== 'string' || data.value.length > 16 || /[\u0000-\u001f\u007f]/.test(data.value)) throw problem(400, '签名最多 16 个字符')
+        room.state.signatures[i] = data.value.trim()
+        broadcast(room)
+        return json(res, 200, { signatures: room.state.signatures })
+      }
       if (data.round !== room.round) return json(res, 200, { ack: player.ack })
       if (action === 'replay') {
         if (room.phase !== 'finished') throw problem(409, '本局还在进行中')
@@ -221,7 +243,8 @@ export function makeArcade({ password = '', reconnectMs = 90000, generateBeadIma
         for (const e of data.events) {
           if (!e || !Number.isSafeInteger(e.seq) || e.seq <= player.ack) continue
           player.ack = e.seq
-          if (applyInput(room.state, i, e)) room.dirty = true
+          const changed = applyInput(room.state, i, e)
+          if (changed || e.type === 'customPattern') room.dirty = true
         }
         if (room.state.result !== null) { adjustPhase(room); broadcast(room) }
       }
