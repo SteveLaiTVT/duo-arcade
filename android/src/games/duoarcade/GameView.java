@@ -29,6 +29,7 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
     public interface HostCallback {
         void onExitGame();
         void onRequestPhotoPick();
+        void onOpenBeadStudio(org.json.JSONObject artwork);
         void onToast(String message);
     }
 

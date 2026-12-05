@@ -23,10 +23,15 @@ version_code=$((major * 10000 + minor * 100 + patch))
 temp="$(mktemp -d)"
 trap 'rm -rf "$temp"' EXIT
 mkdir -p "$temp/classes" "$temp/dex" "$(dirname "$out")"
+mkdir -p "$temp/assets/bead-workshop"
+cp "$project/android/assets/bead-workshop/"* "$temp/assets/bead-workshop/"
+for file in style.css icons.js games.js bead-studio.css bead-studio.js bead-art.js bead-crop.js bead-frame.js bead-gif.js; do
+  cp "$project/public/$file" "$temp/assets/bead-workshop/"
+done
 
 "$tools/aapt2" compile --dir "$project/android/res" -o "$temp/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest "$project/android/AndroidManifest.xml" \
-  --version-code "$version_code" --version-name "$version" -R "$temp/res.zip" -o "$temp/raw.apk"
+  --version-code "$version_code" --version-name "$version" -R "$temp/res.zip" -A "$temp/assets" -o "$temp/raw.apk"
 java -m jdk.compiler/com.sun.tools.javac.Main -source 11 -target 11 -Xlint:-options -encoding UTF-8 -classpath "$platform" -d "$temp/classes" \
   "$project"/android/src/games/duoarcade/*.java
 java -m jdk.jartool/sun.tools.jar.Main --create --file "$temp/classes.jar" -C "$temp/classes" .

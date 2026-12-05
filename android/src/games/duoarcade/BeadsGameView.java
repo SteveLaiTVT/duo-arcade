@@ -163,6 +163,7 @@ public final class BeadsGameView extends GameView {
     // Poster UI Rects
     private final RectF posterCardRect = new RectF();
     private final RectF btnSavePoster = new RectF();
+    private final RectF btnHdPoster = new RectF();
     private final RectF btnClosePoster = new RectF();
     private final RectF btnReplayPoster = new RectF();
     private final RectF[] frameBtns = new RectF[5];
@@ -392,8 +393,11 @@ public final class BeadsGameView extends GameView {
         for (int i = 0; i < 6; i++) {
             stickerBtns[i].set(panelLeft + i * (sw + 4f * dp), 166f * dp, panelLeft + i * (sw + 4f * dp) + sw, 204f * dp);
         }
-        btnSavePoster.set(panelLeft, height - 62f * dp, panelLeft + panelW * 0.58f, height - 18f * dp);
-        btnClosePoster.set(btnSavePoster.right + 10f * dp, height - 62f * dp, panelLeft + panelW, height - 18f * dp);
+        float gap = 8f * dp, buttonW = (panelW - 2f * gap) / 3f;
+        float actionsTop = height - 62f * dp, actionsBottom = height - 18f * dp;
+        btnSavePoster.set(panelLeft, actionsTop, panelLeft + buttonW, actionsBottom);
+        btnHdPoster.set(btnSavePoster.right + gap, actionsTop, btnSavePoster.right + gap + buttonW, actionsBottom);
+        btnClosePoster.set(btnHdPoster.right + gap, actionsTop, panelLeft + panelW, actionsBottom);
         btnReplayPoster.set(panelLeft, height - 112f * dp, panelLeft + panelW, height - 70f * dp);
     }
 
@@ -1034,13 +1038,35 @@ public final class BeadsGameView extends GameView {
             c.drawText(STICKER_ICONS[i], stickerBtns[i].centerX(), stickerBtns[i].centerY() + 6f * dp, textPaint);
         }
 
-        drawTopPill(c, btnSavePoster, "💾 保存高清海报到相册", Color.rgb(207, 247, 148), Color.rgb(14, 20, 30));
+        drawTopPill(c, btnSavePoster, "保存贴纸海报", Color.rgb(44, 58, 86), Color.WHITE);
+        drawTopPill(c, btnHdPoster, "高清装裱", Color.rgb(207, 247, 148), Color.rgb(14, 20, 30));
         drawTopPill(c, btnClosePoster, "返回拼豆", Color.rgb(44, 58, 86), Color.WHITE);
         boolean canVote = online && !myReplayVote;
         String replayLabel = online ? (myReplayVote ? "已投票 · 等待搭档" : "↻ 下一张图样（投票）") : "↻ 下一张图样";
         drawTopPill(c, btnReplayPoster, replayLabel,
             canVote || !online ? Color.rgb(207, 247, 148) : Color.rgb(54, 68, 92),
             canVote || !online ? Color.rgb(14, 20, 30) : Color.rgb(170, 185, 210));
+    }
+
+    private void openHdPoster() {
+        if (host == null) return;
+        int size = gridSize;
+        int[] placed = cells.clone(), pattern = target.clone(), colors = palette.clone();
+        if (placed.length != size * size || pattern.length != placed.length) {
+            host.onToast("豆板正在同步，请稍后再试。");
+            return;
+        }
+        JSONArray colorList = new JSONArray(), beads = new JSONArray();
+        for (int color : colors) colorList.put(String.format(Locale.US, "#%06x", color & 0xffffff));
+        for (int i = 0; i < placed.length; i++) {
+            int color = placed[i] > 0 ? placed[i] : pattern[i];
+            beads.put(color > 0 && color < colors.length ? color : 0);
+        }
+        try {
+            JSONObject artwork = new JSONObject().put("size", size).put("palette", colorList).put("cells", beads)
+                .put("label", correctCount == totalTarget ? "已完成的豆板" : "当前拼豆图样");
+            host.onOpenBeadStudio(artwork);
+        } catch (org.json.JSONException e) { host.onToast("无法读取当前豆板。"); }
     }
 
     private void drawPosterToCanvas(Canvas c, RectF rect) {
@@ -1289,6 +1315,7 @@ public final class BeadsGameView extends GameView {
             }
             if (btnClosePoster.contains(x, y)) { haptics.tick(); posterMode = false; return true; }
             if (btnSavePoster.contains(x, y)) { haptics.tick(); savePosterToGallery(); return true; }
+            if (btnHdPoster.contains(x, y)) { haptics.tick(); openHdPoster(); return true; }
             for (int i = 0; i < 5; i++) {
                 if (frameBtns[i].contains(x, y)) { frameStyle = i; haptics.tick(); return true; }
             }

@@ -35,6 +35,8 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
 
     private LobbyView lobbyView;
     private GameView activeGame;
+    private BeadStudioView beadStudio;
+    private boolean returnToLobbyAfterStudio;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -56,17 +58,20 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     protected void onResume() {
         super.onResume();
         immerse();
-        if (activeGame != null) activeGame.startLoop();
+        if (beadStudio != null) beadStudio.onResume();
+        else if (activeGame != null) activeGame.startLoop();
     }
 
     @Override
     protected void onPause() {
+        if (beadStudio != null) beadStudio.onPause();
         if (activeGame != null) activeGame.stopLoop();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        removeBeadStudio();
         if (activeGame != null) activeGame.onDestroy();
         if (network != null) network.leave();
         if (sound != null) sound.release();
@@ -81,7 +86,9 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
 
     @Override
     public void onBackPressed() {
-        if (activeGame != null) {
+        if (beadStudio != null) {
+            beadStudio.goBackInStudio();
+        } else if (activeGame != null) {
             onExitGame();
         } else {
             super.onBackPressed();
@@ -119,6 +126,11 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
 
         root.removeAllViews();
         lobbyView = new LobbyView(this, haptics, savedUrl, savedPass, new LobbyView.Callback() {
+            @Override
+            public void onOpenBeadWorkshop() {
+                onOpenBeadStudio(null);
+            }
+
             @Override
             public void onStartSolo(String gameId) {
                 launchGame(gameId, false);
@@ -201,6 +213,8 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     }
 
     private void launchGame(String gameId, boolean online) {
+        removeBeadStudio();
+        returnToLobbyAfterStudio = false;
         root.removeAllViews();
         NetworkClient net = online ? network : null;
         if ("hockey".equals(gameId)) {
@@ -246,7 +260,43 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
 
     @Override
     public void onExitGame() {
-        runOnUiThread(this::showLobby);
+        runOnUiThread(() -> {
+            if (beadStudio != null) returnToLobbyAfterStudio = true;
+            else showLobby();
+        });
+    }
+
+    @Override
+    public void onOpenBeadStudio(JSONObject artwork) {
+        if (beadStudio != null) return;
+        beadStudio = new BeadStudioView(this, prefs.getString(PREF_SERVER, DEFAULT_SERVER),
+            prefs.getString(PREF_PASS, ""), artwork, this::closeBeadStudio);
+        if (activeGame != null) {
+            activeGame.stopLoop();
+            activeGame.setVisibility(View.INVISIBLE);
+        } else if (lobbyView != null) lobbyView.setVisibility(View.INVISIBLE);
+        root.addView(beadStudio, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    private void removeBeadStudio() {
+        if (beadStudio == null) return;
+        BeadStudioView studio = beadStudio;
+        beadStudio = null;
+        root.removeView(studio);
+        studio.release();
+    }
+
+    private void closeBeadStudio() {
+        if (beadStudio == null) return;
+        removeBeadStudio();
+        if (returnToLobbyAfterStudio) {
+            returnToLobbyAfterStudio = false;
+            showLobby();
+        } else if (activeGame != null) {
+            activeGame.setVisibility(View.VISIBLE);
+            activeGame.startLoop();
+        } else if (lobbyView != null) lobbyView.setVisibility(View.VISIBLE);
+        immerse();
     }
 
     @Override
@@ -260,6 +310,7 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (beadStudio != null && beadStudio.onPickerResult(requestCode, resultCode, data)) return;
         if (requestCode == REQ_PICK_PHOTO && resultCode == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
             try (InputStream is = getContentResolver().openInputStream(uri)) {
