@@ -6,15 +6,18 @@
 
 ## 在自己的服务器启动
 
-需要 Node.js 20 或更新版本。解压后进入含有 `package.json` 的目录，运行下面的命令。所有依赖和美术资源都已随包提供。
+需要 Node.js 20 或更新版本。解压后进入含有 `package.json` 的目录，安装依赖并启动服务。
 
 ```sh
+npm ci
 npm start
 ```
 
 终端会显示本次的**双人口令**。两人打开同一个服务器地址，例如 `http://服务器IP:3000`。一人选游戏并创建房间，把邀请链接或 6 位邀请码发给搭档。搭档输入双人口令加入后自动开局。网页端大厅提供六款游戏；Android 原生 APK 目前提供其中四款：气垫球、台球、拼豆、双人抬棺。
 
 服务默认监听所有网卡的 3000 端口。直接从外网连接时，需要服务器的防火墙和云服务商的入站规则允许访问选定端口。若已有 HTTPS 域名，也可以将网站和 `/api/` 一起转发到这个服务。
+
+通过反向代理提供联机时，需要为 `/api/rooms/` 转发 WebSocket 升级请求，并保留 `Upgrade` 与 `Connection` 请求头。
 
 ### 口令与端口
 
@@ -39,9 +42,17 @@ docker compose logs arcade
 
 ### 反向代理
 
-服务使用普通 HTTP 请求和持续的 HTTP 响应传送游戏状态。反向代理需要及时转发响应。以下 Nginx 片段适用于已有域名的 `server` 配置。
+Android 使用 WebSocket 传送游戏状态，旧版客户端和网页使用持续的 HTTP 响应。以下 Nginx 片段适用于已有域名的 `server` 配置。
 
 ```nginx
+location ~ ^/api/rooms/[^/]+/socket$ {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 120s;
+}
+
 location / {
     proxy_pass http://127.0.0.1:3000;
     proxy_http_version 1.1;
@@ -50,11 +61,11 @@ location / {
 }
 ```
 
-## 手机横屏和 APK
+## 手机 App 和 APK
 
 两人连接同一台游戏服务器。用手机浏览器时，横过手机后，左右摇杆会排在游戏画面两侧。也可以点右上角的全屏按钮。浏览器若允许网页锁定方向，全屏时会自动锁横屏。
 
-Android 的 APK 启动后会锁定横屏。新安装的 APK 默认使用已部署的 HTTPS 服务 `https://game.bloomyeon.site`；创建房间或加入时仍需填写部署方提供的双人口令。可以在「联机设置」修改为其他手机实际可达的服务器 URL，也可以填写带部署子路径的地址（例如 `https://example.com/arcade`），或直接粘贴 `https://example.com/arcade/?room=ABC123`，APK 会提取服务器地址和 6 位房间码。Android 端和浏览器端可以混合联机，但 APK 只能启动上面列出的四款原生游戏。
+Android 大厅使用竖屏，拼豆、气垫球、台球和双人抬棺使用横屏。新安装的 APK 默认使用已部署的 HTTPS 服务 `https://game.bloomyeon.site`，创建房间或加入时使用部署方提供的双人口令。可以在「联机设置」修改为其他手机实际可达的服务器 URL，也可以填写带部署子路径的地址（例如 `https://example.com/arcade`），或直接粘贴 `https://example.com/arcade/?room=ABC123`，APK 会提取服务器地址和 6 位房间码。Android 端和浏览器端可以在 APK 支持的四款游戏中混合联机。
 
 服务器状态会明确标记为「未配置」「HTTPS 安全」或「HTTP 明文，有窃听风险」。公网或不受信任网络请优先使用 HTTPS。临时在局域网测试时可以使用 HTTP，但应确认网络可信，并记住手机上的 `127.0.0.1` / `localhost` 指向手机自己；若服务跑在电脑上，请填写电脑在同一网络中的局域网 IP 或可访问域名。
 
@@ -69,15 +80,21 @@ Android 的 APK 启动后会锁定横屏。新安装的 APK 默认使用已部�
 | 双人抬棺 | 一人抬后杠，一人抬前杠。把棺木扶稳，一路走到晨钟庭院的钟台。 |
 | 你猜我找 | 一人在旧街机仓库变成道具躲藏，另一人用泡泡枪搜寻。两轮交换角色。 |
 
-短暂掉线或刷新原标签页时，服务器会保留座位 90 秒并暂停对局。主动离开会关闭房间。两人都确认后才会进入下一关或下一轮。房间和比分保存在当前进程内，重启服务器会结束正在进行的房间。
+短暂掉线或刷新原标签页时，服务器会保留座位 90 秒并暂停对局。两人都确认后才会进入下一关或下一轮。拼豆房间的实时对局结束后，仍可用原邀请码重新加入。
 
 ## 拼豆工坊
 
 在大厅选择「拼豆」→「照片创作」。上传照片后可以调整像素格数和还原度，下载大头贴、双人海报、分开的两张 CP 头像或拼豆 GIF。双人海报支持画框描述、对话框文字和两份签名。完成拼豆关卡后也可以选择「装裱作品」。
 
-Android 大厅的「拼豆工坊」可以「单人开始」或「双人建房」。开局即显示 96 × 96 的草帽小猫参考图。点「换参考图」可从相册选图，也可以用文字让 MiniMax 生成新图。拼完后可添加两份签名，并保存 PNG 到手机。单人使用内置图、相册选图和保存支持离线。96 × 96 联机房间和文字生图使用「联机设置」中的服务器。
+Android 大厅的「拼豆工坊」可以「单人开始」或「双人建房」。横屏左侧显示参考图，右侧色卡可上下滚动。点击进度里的「找漏豆」会放大遗漏或放错颜色的格子，并选中正确豆色。开局自带 96 × 96 的草帽小猫参考图，长按这一张内置图可打开「一键铺豆」。点「换参考图」可从相册选图，也可以用文字生成新图。拼完后可添加两份签名，并保存 PNG 到手机。单人使用内置图、相册选图和保存支持离线。96 × 96 联机房间和文字生图使用「联机设置」中的服务器。
 
-在服务器的进程环境或 Docker Compose 的 `.env` 中设置 `MINIMAX_API_KEY`，重启后即可用 MiniMax 生成拼豆素材。中国大陆开放平台账号还需设置 `MINIMAX_REGION=cn`。本地转图在浏览器内处理，MiniMax 只接收提交的描述和用户主动选作参考的照片。 [MiniMax 生图文档](https://platform.minimax.io/docs/api-reference/image-generation-t2i)
+双人拼豆会自动保存房间和已确认的放豆进度，用原房间码即可续拼。每次更换参考图会在同一房间创建新作品，可在「房间作品」切回先前的豆板。拼豆进行中仍可点「保存快照」把当前豆板导出到手机。完成后可选平烫、细闪烫或毛巾烫，保留双人签名并保存成品。
+
+服务端默认将房间和作品写入 `.arcade-data/beads`，可用 `ARCADE_SNAPSHOT_DIR` 调整。Docker Compose 使用 `arcade-data` 卷保留存档。房间存档没有自动过期时间。
+
+在服务器的进程环境或 Docker Compose 的 `.env` 中设置 `OPENAI_API_KEY`，重启后即可用 OpenAI 生成拼豆参考图。默认模型为 `gpt-image-2.6-flare`，可通过 `OPENAI_IMAGE_MODEL` 指定模型。服务同时配置两家密钥时优先使用 OpenAI，`/api/config` 的 `beadsImageProvider` 会显示当前选择。 [OpenAI 生图文档](https://developers.openai.com/api/docs/guides/image-generation)
+
+使用 MiniMax 时设置 `MINIMAX_API_KEY` 和 `BEADS_IMAGE_PROVIDER=minimax`，中国大陆开放平台账号还需设置 `MINIMAX_REGION=cn`。上传转图在本地处理，像素风转换会清理主体外的小散点。生图服务只接收描述和用户主动选作参考的照片。 [MiniMax 生图文档](https://platform.minimax.io/docs/api-reference/image-generation-t2i)
 
 ## 双人抬棺
 
@@ -103,13 +120,15 @@ Android 大厅的「拼豆工坊」可以「单人开始」或「双人建房」
 
 ## 自行构建 APK
 
-准备 Node.js、JDK 17 或更新版本，以及 Android SDK 的 API 35 平台与 Build Tools 35.0.0。设置 `ANDROID_HOME` 后运行下面的命令。
+准备 Node.js、JDK 17 或更新版本，以及 Android SDK 的 API 35 平台与 Build Tools 36.0.0。设置 `ANDROID_HOME` 后运行下面的命令。首次打包会下载 Android WebSocket 客户端依赖。
 
 ```sh
 bash android/build.sh
 ```
 
 输出位于 `dist/duo-arcade.apk`。默认使用本机生成的试玩签名。需要用自己的签名持续升级时，设置 `ARCADE_KEYSTORE`、`ARCADE_KEY_ALIAS`、`ARCADE_STORE_PASS` 和 `ARCADE_KEY_PASS`。APK 连接上面部署的服务器来加载游戏和联机。
+
+打包时可通过环境变量 `ARCADE_APP_ROOM_PASSWORD` 预填正式服的双人口令。使用正式服的 App 会在首次启动该版本时载入预设。
 
 ## 运行测试
 

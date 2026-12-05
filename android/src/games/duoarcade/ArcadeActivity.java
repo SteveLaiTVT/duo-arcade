@@ -2,12 +2,15 @@ package games.duoarcade;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -15,15 +18,25 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import org.json.JSONException;
 import org.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Function;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class ArcadeActivity extends Activity implements GameView.HostCallback {
     private static final String PREF_SERVER = "server";
     private static final String PREF_PASS = "password";
+    private static final String PREF_ROOM_PRESET_VERSION = "production_room_preset_version";
     private static final String DEFAULT_SERVER = "https://game.bloomyeon.site";
+    private static final int SAVE_SNAPSHOT = 1004;
+    private final ExecutorService snapshotExports = Executors.newSingleThreadExecutor();
 
     private SharedPreferences prefs;
     private FrameLayout root;
@@ -35,14 +48,18 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     private GameView activeGame;
     private BeadStudioView beadStudio;
     private boolean returnToLobbyAfterStudio;
+    private boolean snapshotExporting;
+    private JSONObject pendingSnapshot;
+    private String pendingProgressNotice;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("arcade", Context.MODE_PRIVATE);
+        applyProductionRoomPreset();
         haptics = new Haptics(this);
         sound = new SoundEngine();
-        network = new NetworkClient();
+        network = new NetworkClient(this);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(12, 17, 30));
@@ -73,6 +90,7 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         if (activeGame != null) activeGame.onDestroy();
         if (network != null) network.leave();
         if (sound != null) sound.release();
+        snapshotExports.shutdown();
         super.onDestroy();
     }
 
@@ -110,6 +128,7 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     }
 
     private void showLobby() {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         if (activeGame != null) {
             activeGame.onDestroy();
             root.removeView(activeGame);
@@ -187,6 +206,25 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         prefs.edit().putString(PREF_SERVER, url).putString(PREF_PASS, pass).apply();
     }
 
+    private void applyProductionRoomPreset() {
+        String server = NetworkClient.normalizeUrl(prefs.getString(PREF_SERVER, DEFAULT_SERVER));
+        if (!DEFAULT_SERVER.equalsIgnoreCase(server)) return;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                getAssets().open("production-room.json"), StandardCharsets.UTF_8))) {
+            JSONObject preset = new JSONObject(reader.readLine());
+            String version = preset.getString("version");
+            String password = preset.getString("password");
+            if (password.isEmpty() || version.equals(prefs.getString(PREF_ROOM_PRESET_VERSION, ""))) return;
+            prefs.edit()
+                .putString(PREF_SERVER, DEFAULT_SERVER)
+                .putString(PREF_PASS, password)
+                .putString(PREF_ROOM_PRESET_VERSION, version)
+                .apply();
+        } catch (IOException | JSONException ignored) {
+            // A build can omit the production room preset.
+        }
+    }
+
     private boolean supportsNativeGame(String gameId) {
         return "hockey".equals(gameId) || "pool".equals(gameId)
             || "carry".equals(gameId) || "beads".equals(gameId);
@@ -206,6 +244,7 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     }
 
     private void launchGame(String gameId, boolean online) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         removeBeadStudio();
         returnToLobbyAfterStudio = false;
         root.removeAllViews();
@@ -231,7 +270,10 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
                         g.setRoomStatus(snapshot.optString("code", ""), snapshot.optString("phase", ""));
                         g.onServerSnapshot(snapshot);
                         JSONObject state = snapshot.optJSONObject("state");
-                        if (beadStudio != null && state != null) beadStudio.updateSignatures(state.optJSONArray("signatures"));
+                        if (beadStudio != null && state != null) {
+                            if (beadStudio.isOldWork(snapshot.optInt("round"), state)) closeBeadStudio();
+                            else beadStudio.updateWork(state.optJSONArray("signatures"), state.optString("finish", "raw"));
+                        }
                     }
                 }
 
@@ -244,6 +286,12 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
                 @Override
                 public void onError(String message) {
                     onToast("网络断开: " + message);
+                }
+
+                @Override
+                public void onReconnecting() {
+                    NetworkClient.RoomTicket ticket = network.getTicket();
+                    if (activeGame != null && ticket != null) activeGame.setRoomStatus(ticket.code, "reconnecting");
                 }
             });
         }
@@ -266,8 +314,24 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         if (!(activeGame instanceof BeadsGameView) || beadStudio != null) return;
         BeadsGameView game = (BeadsGameView) activeGame;
         int version = game.referenceVersion();
+        int round = game.serverRound();
+        if (game.hasRoomWorks()) {
+            BeadStudioView.RoomWorks works = new BeadStudioView.RoomWorks() {
+                public void list(int offset, BiConsumer<JSONObject, String> callback) {
+                    network.listBeadSessions(offset, callback);
+                }
+
+                public void open(String id, Consumer<String> callback) {
+                    changeRoomWork(game, round, version, "id", id, callback);
+                }
+            };
+            openBeadStudio(null, (reference, callback) ->
+                changeRoomWork(game, round, version, "reference", reference, callback), works, null, null, null);
+            return;
+        }
         Runnable choose = () -> {
-            if (activeGame == game) openBeadStudio(null, reference -> game.replaceReference(version, reference), null);
+            if (activeGame == game) openBeadStudio(null, (reference, callback) ->
+                callback.accept(game.replaceReference(version, reference)), null, null, null, null);
         };
         if (game.hasBeadsPlaced()) {
             new AlertDialog.Builder(this).setTitle("更换参考图？")
@@ -277,18 +341,87 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
         } else choose.run();
     }
 
+    private void changeRoomWork(BeadsGameView game, int round, int version, String key, Object value,
+                                Consumer<String> callback) {
+        if (activeGame != game || game.serverRound() != round || game.referenceVersion() != version) {
+            callback.accept("房间已切换豆板，请打开当前作品后重试。");
+            return;
+        }
+        try {
+            network.changeBeadSession(round, version, new JSONObject().put(key, value), callback);
+        } catch (JSONException e) { callback.accept("无法读取作品。"); }
+    }
+
     @Override
     public void onOpenBeadStudio(JSONObject artwork) {
         int round = artwork.optInt("round", -1);
-        openBeadStudio(artwork, null, round >= 1
-            ? (value, callback) -> network.signBeadWork(round, value, callback) : null);
+        int version = artwork.optInt("referenceVersion", -1);
+        BeadsGameView game = (BeadsGameView) activeGame;
+        boolean roomWorks = game.hasRoomWorks();
+        BiConsumer<String, Consumer<String>> finish = null;
+        if (roomWorks) finish = (value, callback) -> network.finishBeadWork(round, version, value, callback);
+        else if (round < 1) finish = (value, callback) -> { game.setLocalFinish(value); callback.accept(null); };
+        openBeadStudio(artwork, null, null, round >= 1
+            ? (value, callback) -> network.signBeadWork(round, version, value, callback) : null, finish,
+            roomWorks ? () -> { closeBeadStudio(); onChooseBeadReference(); } : null);
     }
 
-    private void openBeadStudio(JSONObject artwork, Function<JSONObject, String> reference,
-                                BiConsumer<String, Consumer<String>> sign) {
+    @Override
+    public void onSaveBeadSnapshot(JSONObject artwork, String progressNotice) {
+        if (snapshotExporting || isDestroyed()) return;
+        snapshotExporting = true;
+        String name = "DuoBeads_Snapshot_" + System.currentTimeMillis() + ".png";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            exportSnapshot(artwork, progressNotice, name, null);
+            return;
+        }
+        pendingSnapshot = artwork;
+        pendingProgressNotice = progressNotice;
+        Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("image/png").putExtra(Intent.EXTRA_TITLE, name);
+        try {
+            startActivityForResult(save, SAVE_SNAPSHOT);
+        } catch (ActivityNotFoundException e) {
+            finishSnapshotExport("设备暂时无法打开保存位置", progressNotice);
+        }
+    }
+
+    private void exportSnapshot(JSONObject artwork, String progressNotice, String name, Uri uri) {
+        snapshotExports.execute(() -> {
+            String message;
+            try {
+                if (uri == null) {
+                    BeadImageExport.saveToGallery(this, name, output -> BeadImageExport.writeSnapshot(artwork, output));
+                    message = "快照已保存到相册";
+                } else {
+                    try (OutputStream output = getContentResolver().openOutputStream(uri)) {
+                        if (output == null) throw new IOException("文件无法写入");
+                        BeadImageExport.writeSnapshot(artwork, output);
+                    }
+                    message = "快照已保存";
+                }
+            } catch (IOException | RuntimeException e) {
+                message = "无法保存快照，请重试";
+            }
+            String result = message;
+            runOnUiThread(() -> finishSnapshotExport(result, progressNotice));
+        });
+    }
+
+    private void finishSnapshotExport(String message, String progressNotice) {
+        snapshotExporting = false;
+        pendingSnapshot = null;
+        pendingProgressNotice = null;
+        if (progressNotice != null) onToast(message + " · " + progressNotice);
+        else onToast(message);
+    }
+
+    private void openBeadStudio(JSONObject artwork, BiConsumer<JSONObject, Consumer<String>> reference,
+                                BeadStudioView.RoomWorks works, BiConsumer<String, Consumer<String>> sign,
+                                BiConsumer<String, Consumer<String>> finish, Runnable choose) {
         if (beadStudio != null) return;
         beadStudio = new BeadStudioView(this, prefs.getString(PREF_SERVER, DEFAULT_SERVER),
-            prefs.getString(PREF_PASS, ""), artwork, this::closeBeadStudio, reference, sign);
+            prefs.getString(PREF_PASS, ""), artwork, this::closeBeadStudio, reference, works, sign, finish, choose);
         if (activeGame != null) {
             activeGame.stopLoop();
             activeGame.setVisibility(View.INVISIBLE);
@@ -320,6 +453,12 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == SAVE_SNAPSHOT && pendingSnapshot != null) {
+            Uri uri = data == null ? null : data.getData();
+            if (resultCode == RESULT_OK && uri != null) exportSnapshot(pendingSnapshot, pendingProgressNotice, null, uri);
+            else finishSnapshotExport("已取消保存图片", pendingProgressNotice);
+            return;
+        }
         if (beadStudio != null) beadStudio.onPickerResult(requestCode, resultCode, data);
     }
 

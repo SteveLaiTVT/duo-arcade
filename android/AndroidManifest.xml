@@ -5,8 +5,9 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <application android:allowBackup="false" android:label="双人街机厅" android:icon="@drawable/launcher"
         android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="true">
-        <activity android:name=".ArcadeActivity" android:exported="true" android:screenOrientation="sensorLandscape"
-            android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize">
+        <activity android:name=".ArcadeActivity" android:exported="true" android:screenOrientation="sensorPortrait"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

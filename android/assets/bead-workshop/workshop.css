@@ -37,7 +37,34 @@ form { display: grid; gap: .75rem; }
 .secondary, .back { background: #2a304a; color: #f7e9fc; }
 .back { min-width: 2.75rem; padding: 0; font-size: 1.5rem; }
 .reference { width: min(100%, 25rem); margin: auto; display: grid; gap: .7rem; }
-.reference > p { color: #b9b9d7; }
+.room-works { display: grid; gap: .65rem; }
+.room-works h2 { margin: 0; font-size: 1.05rem; }
+.works-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.works-heading span { color: #c2bfdc; font: .85rem ui-monospace, monospace; }
+.works-list { display: grid; gap: .5rem; }
+.work-current, .work-card {
+  display: grid;
+  grid-template-columns: 2.85rem minmax(0, 1fr);
+  gap: .7rem;
+  align-items: center;
+  width: 100%;
+  padding: .5rem;
+  border: 1px solid #38354f;
+  border-radius: .65rem;
+  background: #202238;
+  color: inherit;
+  text-align: start;
+}
+.work-current { border-color: #786286; }
+.work-current canvas, .work-card canvas {
+  width: 2.85rem;
+  height: 2.85rem;
+  border-radius: .35rem;
+  background: #f4e5d1;
+  image-rendering: pixelated;
+}
+.works-list strong, .works-list small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.works-list small { margin-top: .22rem; color: #c0b8d3; }
 
 label { display: grid; gap: .3rem; color: #e2daed; font-size: .9rem; }
 input, textarea {
@@ -57,13 +84,36 @@ input, textarea {
   gap: 1rem;
   align-items: center;
 }
-canvas {
+.finished form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.finished .finish-options, .finished .primary, .finished .status { grid-column: 1 / -1; }
+.work-preview {
   display: block;
   width: 100%;
   max-height: 72vh;
   object-fit: contain;
+  border-radius: .85rem;
+  background: #231f31;
+}
+.works-shortcut { margin-inline-start: auto; padding-inline: .75rem; }
+.finish-options { min-width: 0; margin: 0; padding: 0; border: 0; }
+.finish-options legend { margin-bottom: .35rem; color: #e2daed; font-size: .9rem; }
+.finish-choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35rem; }
+.finish-choices button {
+  min-height: 2.75rem;
+  padding: .3rem .15rem;
+  border: 1px solid #4f4461;
+  border-radius: .55rem;
+  background: #28263b;
+  color: #f6eaf4;
+  font-size: .875rem;
+}
+.finish-choices button[aria-pressed="true"] {
+  border-color: #f5adce;
+  background: #f5adce;
+  color: #322132;
+  font-weight: 700;
 }
 @media (orientation: portrait) {
   .finished { grid-template-columns: 1fr; }
-  canvas { max-height: 50vh; }
+  .work-preview { max-height: 44vh; }
 }

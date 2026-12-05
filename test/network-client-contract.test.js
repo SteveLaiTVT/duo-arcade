@@ -14,7 +14,7 @@ function between(start, end) {
 }
 
 test('online identity survives a transient stream outage', () => {
-  const method = between('public boolean isOnline()', '    public void setListener')
+  const method = between('public boolean isOnline()', '    public boolean canSendInput()')
   assert.match(method, /currentTicket\s*!=\s*null/)
   assert.match(method, /terminalGeneration\s*!=\s*generation\.get\(\)/)
   assert.doesNotMatch(method, /streaming/)

@@ -2,12 +2,9 @@ package games.duoarcade;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
-import android.content.ContentValues;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
-import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -34,7 +31,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
 public final class BeadStudioView extends WebView {
     private static final int PICK_IMAGE = 1002;
@@ -48,13 +44,19 @@ public final class BeadStudioView extends WebView {
     private final String password;
     private final String artwork;
     private final Runnable onClose;
-    private final Function<JSONObject, String> onReference;
+    private final BiConsumer<JSONObject, Consumer<String>> onReference;
     private final BiConsumer<String, Consumer<String>> onSign;
+    private final BiConsumer<String, Consumer<String>> onFinish;
+    private final RoomWorks roomWorks;
+    private final Runnable onChooseReference;
+    private final int workRound;
+    private final int workVersion;
     private final ExecutorService io = Executors.newFixedThreadPool(2);
     private final AtomicReference<ImageRequest> generating = new AtomicReference<>();
     private ValueCallback<Uri[]> photoChooser;
     private SaveRequest pendingSave;
     private volatile String latestSignatures = "[]";
+    private volatile String latestFinish = "raw";
     private volatile boolean closed;
 
     private static final class ImageRequest {
@@ -79,9 +81,15 @@ public final class BeadStudioView extends WebView {
         }
     }
 
+    interface RoomWorks {
+        void list(int offset, BiConsumer<JSONObject, String> callback);
+        void open(String id, Consumer<String> callback);
+    }
+
     public BeadStudioView(Activity activity, String server, String password, JSONObject artwork, Runnable onClose,
-                          Function<JSONObject, String> onReference,
-                          BiConsumer<String, Consumer<String>> onSign) {
+                          BiConsumer<JSONObject, Consumer<String>> onReference, RoomWorks roomWorks,
+                          BiConsumer<String, Consumer<String>> onSign, BiConsumer<String, Consumer<String>> onFinish,
+                          Runnable onChooseReference) {
         super(activity);
         this.activity = activity;
         this.server = NetworkClient.normalizeUrl(server);
@@ -90,9 +98,15 @@ public final class BeadStudioView extends WebView {
         this.onClose = onClose;
         this.onReference = onReference;
         this.onSign = onSign;
+        this.onFinish = onFinish;
+        this.roomWorks = roomWorks;
+        this.onChooseReference = onChooseReference;
+        this.workRound = artwork == null ? -1 : artwork.optInt("round", -1);
+        this.workVersion = artwork == null ? -1 : artwork.optInt("referenceVersion", -1);
         if (artwork != null) {
             JSONArray signatures = artwork.optJSONArray("signatures");
             if (signatures != null) latestSignatures = signatures.toString();
+            latestFinish = artwork.optString("finish", "raw");
         }
 
         WebSettings settings = getSettings();
@@ -166,13 +180,21 @@ public final class BeadStudioView extends WebView {
         if (!closed) onClose.run();
     }
 
-    public void updateSignatures(JSONArray signatures) {
+    boolean isOldWork(int round, JSONObject state) {
+        return workRound >= 1 && (workRound != round || workVersion != state.optInt("referenceVersion", 0));
+    }
+
+    public void updateWork(JSONArray signatures, String finish) {
         if (!closed && onSign != null && signatures != null) {
             String updated = signatures.toString();
             if (!latestSignatures.equals(updated)) {
                 latestSignatures = updated;
                 evaluateJavascript("window.beadWorkshopSignatures?.(" + updated + ")", null);
             }
+        }
+        if (!closed && onFinish != null && !latestFinish.equals(finish)) {
+            latestFinish = finish;
+            evaluateJavascript("window.beadWorkshopFinish?.(" + JSONObject.quote(finish) + ")", null);
         }
     }
 
@@ -229,7 +251,7 @@ public final class BeadStudioView extends WebView {
             if (generating.get() != request) return;
             JSONObject body = new JSONObject(json);
             if (body.optString("password").isEmpty()) body.put("password", password);
-            connection = connect("/api/beads/generate", 57000);
+            connection = connect("/api/beads/generate", 120000);
             request.connection = connection;
             if (generating.get() != request) return;
             byte[] encoded = body.toString().getBytes(StandardCharsets.UTF_8);
@@ -259,27 +281,11 @@ public final class BeadStudioView extends WebView {
     }
 
     private void saveToGallery(int id, byte[] bytes) {
-        Uri uri = null;
         try {
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.Images.Media.DISPLAY_NAME, "DuoBeads_" + System.currentTimeMillis() + ".png");
-            values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-            values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DuoArcade");
-            values.put(MediaStore.Images.Media.IS_PENDING, 1);
-            uri = activity.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-            if (uri == null) throw new IOException("无法创建相册图片");
-            try (OutputStream output = activity.getContentResolver().openOutputStream(uri)) {
-                if (output == null) throw new IOException("相册图片无法写入");
-                output.write(bytes);
-            }
-            values.clear();
-            values.put(MediaStore.Images.Media.IS_PENDING, 0);
-            if (activity.getContentResolver().update(uri, values, null, null) == 0) throw new IOException("无法发布相册图片");
+            BeadImageExport.saveToGallery(activity, "DuoBeads_" + System.currentTimeMillis() + ".png",
+                output -> output.write(bytes));
             reply(id, "gallery", null);
         } catch (IOException | RuntimeException e) {
-            if (uri != null) {
-                try { activity.getContentResolver().delete(uri, null, null); } catch (RuntimeException ignored) { }
-            }
             reply(id, null, "无法保存到手机相册，请检查可用空间后重试。");
         }
     }
@@ -287,7 +293,14 @@ public final class BeadStudioView extends WebView {
     public final class Bridge {
         @JavascriptInterface public String artwork() { return artwork; }
         @JavascriptInterface public String signatures() { return latestSignatures; }
+        @JavascriptInterface public String finishStyle() { return latestFinish; }
+        @JavascriptInterface public boolean hasRoomWorks() { return roomWorks != null; }
+        @JavascriptInterface public boolean sharesFinish() { return onFinish != null; }
+        @JavascriptInterface public boolean canChooseReference() { return onChooseReference != null; }
         @JavascriptInterface public void close() { activity.runOnUiThread(onClose); }
+        @JavascriptInterface public void chooseReference() {
+            if (onChooseReference != null) activity.runOnUiThread(onChooseReference);
+        }
 
         @JavascriptInterface public void generate(int id, String json) {
             if (closed || onReference == null) return;
@@ -303,10 +316,29 @@ public final class BeadStudioView extends WebView {
             activity.runOnUiThread(() -> {
                 if (closed) return;
                 try {
-                    String error = onReference.apply(new JSONObject(json));
-                    if (error == null) onClose.run();
-                    else reply(id, null, error);
+                    onReference.accept(new JSONObject(json), error -> finishChoosing(id, error));
                 } catch (Exception e) { reply(id, null, "无法读取参考图。"); }
+            });
+        }
+
+        @JavascriptInterface public void listWorks(int id, int offset) {
+            if (roomWorks == null) { reply(id, null, "无法读取房间作品。"); return; }
+            activity.runOnUiThread(() -> {
+                if (!closed) roomWorks.list(offset, (value, error) -> reply(id, value, error));
+            });
+        }
+
+        @JavascriptInterface public void openWork(int id, String workId) {
+            if (roomWorks == null || workId.length() > 40) { reply(id, null, "找不到这张作品。"); return; }
+            activity.runOnUiThread(() -> {
+                if (!closed) roomWorks.open(workId, error -> finishChoosing(id, error));
+            });
+        }
+
+        @JavascriptInterface public void finish(int id, String value) {
+            if (onFinish == null || value.length() > 12) { reply(id, null, "无法同步烫豆效果。"); return; }
+            activity.runOnUiThread(() -> {
+                if (!closed) onFinish.accept(value, error -> reply(id, error == null, error));
             });
         }
 
@@ -340,5 +372,11 @@ public final class BeadStudioView extends WebView {
                 }
             });
         }
+    }
+
+    private void finishChoosing(int id, String error) {
+        if (closed) return;
+        if (error == null) onClose.run();
+        else reply(id, null, error);
     }
 }

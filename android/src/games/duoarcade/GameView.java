@@ -30,6 +30,7 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
         void onExitGame();
         void onChooseBeadReference();
         void onOpenBeadStudio(org.json.JSONObject artwork);
+        void onSaveBeadSnapshot(org.json.JSONObject artwork, String progressNotice);
         void onToast(String message);
     }
 
@@ -146,7 +147,8 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
     private void drawRoomStatus(Canvas canvas) {
         String text;
         if ("waiting".equals(roomPhase)) text = "房间 " + roomCode + " · 等待搭档加入";
-        else if ("paused".equals(roomPhase)) text = "对局已暂停 · 等待重新连接，请重新操作";
+        else if ("reconnecting".equals(roomPhase)) text = "连接已断开 · 正在自动重连";
+        else if ("paused".equals(roomPhase)) text = "对局已暂停 · 等待搭档重新连接";
         else return;
         float width = Math.min(canvas.getWidth() - 24f * dp, Math.max(220f * dp, uiTextPaint.measureText(text) + 32f * dp));
         float left = (canvas.getWidth() - width) / 2f;

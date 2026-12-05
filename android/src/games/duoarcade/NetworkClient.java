@@ -1,29 +1,40 @@
 package games.duoarcade;
 
+import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import okhttp3.OkHttp;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
 
 public final class NetworkClient {
     public interface Listener {
         void onState(JSONObject snapshot);
         void onClosed(String reason);
         void onError(String message);
+        void onReconnecting();
     }
 
     public static final class RoomTicket {
@@ -33,6 +44,8 @@ public final class NetworkClient {
         public final int seat;
         public final String token;
         public final boolean beadWorkshop;
+        final boolean beadSessions;
+        final boolean webSocket;
 
         public RoomTicket(String serverUrl, JSONObject response) throws Exception {
             this.serverUrl = serverUrl;
@@ -41,6 +54,8 @@ public final class NetworkClient {
             this.seat = response.getInt("seat");
             this.token = response.getString("token");
             this.beadWorkshop = response.optBoolean("beadWorkshop", false);
+            this.beadSessions = response.optBoolean("beadSessions", false);
+            this.webSocket = response.optBoolean("webSocket", false);
         }
     }
 
@@ -51,6 +66,8 @@ public final class NetworkClient {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object stateLock = new Object();
     private final AtomicLong generation = new AtomicLong(0);
+    private final OkHttpClient sockets;
+    private final LinkedHashMap<Integer, JSONObject> socketInputs = new LinkedHashMap<>();
 
     private volatile RoomTicket currentTicket;
     private volatile int currentRound = 1;
@@ -59,11 +76,39 @@ public final class NetworkClient {
     private volatile boolean streaming = false;
     private volatile HttpURLConnection streamConn;
     private volatile Listener listener;
+    private volatile boolean usingSocket;
+    private volatile boolean socketReady;
+    private WebSocket roomSocket;
+    private long socketBackoff = 250L;
+    private boolean socketEstablished;
+    private int requestIds;
+    private PendingBeadRequest pendingBeadRequest;
     private int nextSeq = 0;
     private JSONObject pendingState;
     private long pendingStateGeneration = -1L;
     private long terminalGeneration = -1L;
     private long notifiedPausedGeneration = -1L;
+
+    private static final class PendingBeadRequest {
+        final int id;
+        final BiConsumer<JSONObject, String> callback;
+
+        PendingBeadRequest(int id, BiConsumer<JSONObject, String> callback) {
+            this.id = id;
+            this.callback = callback;
+        }
+    }
+
+    public NetworkClient(Context context) {
+        OkHttp.INSTANCE.initialize(context.getApplicationContext());
+        sockets = new OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .pingInterval(12, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build();
+    }
 
     public RoomTicket getTicket() { return currentTicket; }
 
@@ -71,6 +116,12 @@ public final class NetworkClient {
     public boolean isOnline() {
         return currentTicket != null && terminalGeneration != generation.get();
     }
+
+    public boolean canSendInput() {
+        return isOnline() && "playing".equals(currentPhase) && (usingSocket ? socketReady : streaming);
+    }
+
+    public boolean keepsPausedBeads() { return usingSocket; }
 
     public void setListener(Listener listener) {
         JSONObject pending = null;
@@ -115,6 +166,7 @@ public final class NetworkClient {
                 if (workshop) body.put("beadWorkshop", true);
                 JSONObject res = postJson(base + "/api/rooms", body, null);
                 RoomTicket t = new RoomTicket(base, res);
+                requireHockeySocket(t);
                 if (workshop && !t.beadWorkshop) {
                     try { postJson(base + "/api/rooms/" + t.code + "/leave", new JSONObject(), t.token); }
                     catch (Exception ignored) { }
@@ -148,6 +200,7 @@ public final class NetworkClient {
                 body.put("supportedGames", supportedGames);
                 JSONObject res = postJson(base + "/api/rooms/" + cleanCode + "/join", body, null);
                 RoomTicket t = new RoomTicket(base, res);
+                requireHockeySocket(t);
                 if (!isCurrentGeneration(g)) return;
                 installTicket(t, g);
                 startStream(t, g);
@@ -190,10 +243,140 @@ public final class NetworkClient {
 
     private boolean isCurrentGeneration(long g) { return generation.get() == g; }
 
+    private void requireHockeySocket(RoomTicket ticket) throws Exception {
+        if (!"hockey".equals(ticket.game) || ticket.webSocket) return;
+        try { postJson(roomUrl(ticket, "leave"), new JSONObject(), ticket.token); }
+        catch (Exception ignored) { }
+        throw new IOException("双人气垫球需要支持 WebSocket 的服务器。");
+    }
+
     private void startStream(RoomTicket t, long g) {
         stopStreamOnly();
-        streaming = true;
-        io.execute(() -> runStream(t, g));
+        synchronized (stateLock) {
+            if (!isCurrentGeneration(g) || currentTicket != t) return;
+            usingSocket = t.webSocket;
+            socketBackoff = 250L;
+            socketEstablished = false;
+            if (usingSocket) openSocket(t, g);
+            else {
+                streaming = true;
+                io.execute(() -> runStream(t, g));
+            }
+        }
+    }
+
+    private String roomUrl(RoomTicket t, String action) {
+        return t.serverUrl + "/api/rooms/" + t.code + "/" + action;
+    }
+
+    private void openSocket(RoomTicket t, long g) {
+        synchronized (stateLock) {
+            if (!usingSocket || !isCurrentGeneration(g) || currentTicket != t || terminalGeneration == g) return;
+            Request request = new Request.Builder().url(roomUrl(t, "socket"))
+                .header("Authorization", "Bearer " + t.token).build();
+            roomSocket = sockets.newWebSocket(request, new WebSocketListener() {
+                @Override public void onMessage(WebSocket ws, String message) {
+                    receiveSocketFrame(ws, g, message);
+                }
+                @Override public void onClosing(WebSocket ws, int code, String reason) {
+                    ws.close(1000, "");
+                }
+                @Override public void onClosed(WebSocket ws, int code, String reason) {
+                    socketEnded(t, g, ws, 0);
+                }
+                @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
+                    socketEnded(t, g, ws, response == null ? 0 : response.code());
+                }
+            });
+        }
+    }
+
+    private void receiveSocketFrame(WebSocket ws, long g, String message) {
+        try {
+            JSONObject frame = new JSONObject(message);
+            synchronized (stateLock) {
+                if (ws != roomSocket || !isCurrentGeneration(g) || terminalGeneration == g) return;
+                switch (frame.optString("type")) {
+                    case "state":
+                        boolean resume = !socketReady || !"playing".equals(currentPhase);
+                        socketReady = true;
+                        socketEstablished = true;
+                        socketBackoff = 250L;
+                        deliverState(frame, g);
+                        if (resume && "playing".equals(currentPhase)) {
+                            for (JSONObject inputEvent : socketInputs.values()) {
+                                if (!sendSocketInput(inputEvent, currentRound)) {
+                                    ws.cancel();
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    case "ack":
+                        if (frame.optInt("round", -1) == currentRound) acknowledgeLocked(frame.optInt("ack", 0));
+                        break;
+                    case "saved":
+                    case "beadReply":
+                    case "error":
+                        if (pendingBeadRequest != null && pendingBeadRequest.id == frame.optInt("requestId", -1)) {
+                            boolean failed = "error".equals(frame.optString("type"));
+                            finishBeadRequestLocked(failed ? null : frame,
+                                failed ? frame.optString("message", "同步失败，请重试。") : null);
+                        }
+                        break;
+                    case "closed":
+                        finishClosed(g, frame.optString("message", "房间已关闭"));
+                        break;
+                    default:
+                        break;
+                }
+            }
+        } catch (org.json.JSONException ignored) { }
+    }
+
+    private void socketEnded(RoomTicket t, long g, WebSocket ws, int responseCode) {
+        synchronized (stateLock) {
+            if (ws != roomSocket || !isCurrentGeneration(g) || terminalGeneration == g) return;
+            roomSocket = null;
+            socketReady = false;
+            finishBeadRequestLocked(null, "联机中断，操作尚未确认。");
+            if (responseCode == 401 || responseCode == 403 || responseCode == 410) {
+                finishExpired(g, t.beadSessions ? "联机连接已结束，请用原房间码继续拼豆。" : "房间已过期或无权访问");
+                return;
+            }
+            if (!"hockey".equals(t.game) && !socketEstablished && (responseCode == 200 || responseCode == 400 || responseCode == 404
+                    || responseCode == 405 || responseCode == 426 || responseCode == 501)) {
+                usingSocket = false;
+                streaming = true;
+                io.execute(() -> runStream(t, g));
+                return;
+            }
+            if ("beads".equals(t.game)) {
+                socketInputs.values().removeIf(event -> "beadReact".equals(event.optString("type")));
+            } else socketInputs.clear();
+            main.post(() -> {
+                Listener l = listener;
+                if (l != null && isCurrentGeneration(g) && !socketReady) l.onReconnecting();
+            });
+            long delay = socketBackoff;
+            socketBackoff = Math.min(4000L, delay * 2L);
+            main.postDelayed(() -> openSocket(t, g), delay);
+        }
+    }
+
+    private boolean sendSocketInput(JSONObject event, int round) throws org.json.JSONException {
+        return sendSocketFrame(new JSONObject().put("type", "input").put("round", round)
+            .put("events", new JSONArray().put(event)));
+    }
+
+    private boolean sendSocketFrame(JSONObject frame) {
+        return roomSocket != null && socketReady && roomSocket.queueSize() < 512 * 1024
+            && roomSocket.send(frame.toString());
+    }
+
+    private void acknowledgeLocked(int ack) {
+        latestAck = Math.max(latestAck, ack);
+        socketInputs.keySet().removeIf(seq -> seq <= latestAck);
     }
 
     private void runStream(RoomTicket t, long g) {
@@ -240,6 +423,10 @@ public final class NetworkClient {
             }
             if (!retry) return;
             streaming = false;
+            main.post(() -> {
+                Listener l = listener;
+                if (l != null && isCurrentGeneration(g) && !streaming) l.onReconnecting();
+            });
             try { Thread.sleep(delay); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
             delay = Math.min(4000L, delay * 2L);
             if (isCurrentGeneration(g) && currentTicket == t && terminalGeneration != g) streaming = true;
@@ -256,13 +443,19 @@ public final class NetworkClient {
                 nextSeq = 0;
                 latestAck = 0;
                 clearInputQueueLocked();
+                socketInputs.clear();
+                finishBeadRequestLocked(null, "豆板已更换，请重试。");
             }
             currentPhase = obj.optString("phase", currentPhase);
             JSONArray players = obj.optJSONArray("players");
             if (players != null && currentTicket.seat < players.length()) {
-                latestAck = Math.max(latestAck, players.optJSONObject(currentTicket.seat).optInt("ack", 0));
+                JSONObject me = players.optJSONObject(currentTicket.seat);
+                if (me != null) acknowledgeLocked(me.optInt("ack", 0));
             }
-            if (!"playing".equals(currentPhase)) clearInputQueueLocked();
+            if (!"playing".equals(currentPhase)) {
+                clearInputQueueLocked();
+                if (!"paused".equals(currentPhase) || !"beads".equals(currentTicket.game)) socketInputs.clear();
+            }
             Listener l = listener;
             if (l == null) {
                 pendingState = obj;
@@ -287,7 +480,10 @@ public final class NetworkClient {
             if (!isCurrentGeneration(g)) return;
             terminalGeneration = g;
             streaming = false;
+            socketReady = false;
             clearInputQueueLocked();
+            socketInputs.clear();
+            finishBeadRequestLocked(null, "房间已关闭，操作尚未确认。");
         }
         main.post(() -> { if (isCurrentGeneration(g)) { Listener l = listener; if (l != null) l.onClosed(reason); } });
     }
@@ -299,6 +495,9 @@ public final class NetworkClient {
             streaming = false;
             currentTicket = null;
             clearInputQueueLocked();
+            socketInputs.clear();
+            socketReady = false;
+            finishBeadRequestLocked(null, "房间已关闭，操作尚未确认。");
         }
         // Expiry is a terminal session closure, not an ordinary transient input error.
         main.post(() -> { if (isCurrentGeneration(g)) { Listener l = listener; if (l != null) l.onClosed(reason); } });
@@ -321,14 +520,20 @@ public final class NetworkClient {
             t = currentTicket;
             g = generation.get();
             round = currentRound;
-            if (t == null || terminalGeneration == g || round <= 0) return -1;
+            if (t == null || terminalGeneration == g || round <= 0 || !canSendInput()) return -1;
+            if (usingSocket && socketInputs.size() >= 256) return -1;
             seq = ++nextSeq;
-        }
-        try {
-            copy.put("seq", seq);
-        } catch (Exception e) {
-            postError("输入事件无效");
-            return -1;
+            try {
+                copy.put("seq", seq);
+                if (usingSocket) {
+                    if (!sendSocketInput(copy, round)) return -1;
+                    socketInputs.put(seq, copy);
+                    return seq;
+                }
+            } catch (Exception e) {
+                postError("输入事件无效");
+                return -1;
+            }
         }
         if (!enqueueInput(() -> sendInputUntilAccepted(copy, t, g, round, seq))) return -1;
         return seq;
@@ -374,20 +579,133 @@ public final class NetworkClient {
     }
 
     public void sendReplay() {
+        sendReplay(-1);
+    }
+
+    public void sendReplay(int referenceVersion) {
         final RoomTicket t = currentTicket;
         final long g = generation.get();
+        final int round = currentRound;
         if (t == null || terminalGeneration == g) return;
+        synchronized (stateLock) {
+            if (!isCurrentGeneration(g)) return;
+            if (usingSocket) {
+                try {
+                    JSONObject request = new JSONObject().put("type", "replay").put("round", round);
+                    if (t.beadWorkshop && referenceVersion >= 0) request.put("referenceVersion", referenceVersion);
+                    sendSocketFrame(request);
+                }
+                catch (org.json.JSONException ignored) { }
+                return;
+            }
+        }
         enqueueInput(() -> {
             if (!isCurrentGeneration(g) || currentTicket != t || terminalGeneration == g) return;
             try {
                 JSONObject body = new JSONObject();
-                body.put("round", currentRound);
+                body.put("round", round);
+                if (t.beadWorkshop && referenceVersion >= 0) body.put("referenceVersion", referenceVersion);
                 postJson(t.serverUrl + "/api/rooms/" + t.code + "/replay", body, t.token);
             } catch (Throwable ignored) {}
         });
     }
 
-    public void signBeadWork(int round, String value, Consumer<String> result) {
+    public void saveBeads(int round, int version, BiConsumer<JSONObject, String> callback) {
+        beadRequest("save", round, version, new JSONObject(), callback);
+    }
+
+    public void fillStarter(int round, int version, Consumer<String> callback) {
+        beadRequest("starter-fill", round, version, new JSONObject(), (result, error) -> callback.accept(error));
+    }
+
+    public void listBeadSessions(int offset, BiConsumer<JSONObject, String> callback) {
+        RoomTicket ticket = currentTicket;
+        long g = generation.get();
+        if (ticket == null || !ticket.beadSessions) {
+            callback.accept(null, "无法读取房间作品。");
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject response = postJson(roomUrl(ticket, "sessions"), new JSONObject().put("offset", offset), ticket.token);
+                main.post(() -> callback.accept(isCurrentGeneration(g) ? response : null,
+                    isCurrentGeneration(g) ? null : "房间已关闭。"));
+            } catch (Exception e) {
+                main.post(() -> callback.accept(null, "无法读取房间作品，请重试。"));
+            }
+        });
+    }
+
+    public void changeBeadSession(int round, int version, JSONObject selection, Consumer<String> callback) {
+        beadRequest("session", round, version, selection, (result, error) -> callback.accept(error));
+    }
+
+    public void finishBeadWork(int round, int version, String value, Consumer<String> callback) {
+        try {
+            beadRequest("finish", round, version, new JSONObject().put("value", value),
+                (result, error) -> callback.accept(error));
+        } catch (org.json.JSONException e) { callback.accept("无法保存烫豆效果。"); }
+    }
+
+    private void beadRequest(String action, int round, int version, JSONObject request,
+                             BiConsumer<JSONObject, String> callback) {
+        synchronized (stateLock) {
+            RoomTicket t = currentTicket;
+            long g = generation.get();
+            if (t == null || terminalGeneration == g || round < 1 || round != currentRound) {
+                main.post(() -> callback.accept(null, "联机尚未同步。"));
+                return;
+            }
+            if (pendingBeadRequest != null) {
+                main.post(() -> callback.accept(null, "正在同步作品，请稍后重试。"));
+                return;
+            }
+            int id = ++requestIds;
+            pendingBeadRequest = new PendingBeadRequest(id, callback);
+            try {
+                request.put("type", action).put("requestId", id).put("round", round);
+                if (t.beadWorkshop) request.put("referenceVersion", version);
+                if (usingSocket) {
+                    if (!sendSocketFrame(request)) finishBeadRequestLocked(null, "联机尚未恢复。");
+                } else if (!enqueueInput(() -> beadRequestOverHttp(t, g, action, request, id))) {
+                    finishBeadRequestLocked(null, "联机操作过多，请稍后重试。");
+                }
+            } catch (org.json.JSONException e) {
+                finishBeadRequestLocked(null, "作品参数无效。");
+            }
+            main.postDelayed(() -> {
+                synchronized (stateLock) {
+                    if (pendingBeadRequest != null && pendingBeadRequest.id == id) {
+                        finishBeadRequestLocked(null, "同步等待超时，请重试。");
+                    }
+                }
+            }, 8000L);
+        }
+    }
+
+    private void beadRequestOverHttp(RoomTicket ticket, long g, String action, JSONObject request, int id) {
+        try {
+            if (!isCurrentGeneration(g)) return;
+            JSONObject result = postJson(roomUrl(ticket, action), request, ticket.token);
+            synchronized (stateLock) {
+                if (pendingBeadRequest != null && pendingBeadRequest.id == id) finishBeadRequestLocked(result, null);
+            }
+        } catch (Exception e) {
+            synchronized (stateLock) {
+                if (pendingBeadRequest != null && pendingBeadRequest.id == id) {
+                    finishBeadRequestLocked(null, e.getMessage() == null ? "作品同步失败，请重试。" : e.getMessage());
+                }
+            }
+        }
+    }
+
+    private void finishBeadRequestLocked(JSONObject result, String message) {
+        PendingBeadRequest request = pendingBeadRequest;
+        pendingBeadRequest = null;
+        if (request != null) main.post(() -> request.callback.accept(result, message));
+    }
+
+    public void signBeadWork(int round, int version, String value, Consumer<String> result) {
         RoomTicket t = currentTicket;
         long g = generation.get();
         if (t == null || round != currentRound || !"finished".equals(currentPhase)) {
@@ -398,6 +716,7 @@ public final class NetworkClient {
             String error = null;
             try {
                 JSONObject body = new JSONObject().put("round", round).put("value", value);
+                if (t.beadWorkshop) body.put("referenceVersion", version);
                 postJson(t.serverUrl + "/api/rooms/" + t.code + "/sign", body, t.token);
             } catch (Exception e) {
                 error = e.getMessage() == null ? "签名同步失败，请重试。" : e.getMessage();
@@ -442,6 +761,12 @@ public final class NetworkClient {
         synchronized (stateLock) {
             conn = streamConn;
             streamConn = null;
+            if (roomSocket != null) roomSocket.cancel();
+            roomSocket = null;
+            usingSocket = false;
+            socketReady = false;
+            socketInputs.clear();
+            finishBeadRequestLocked(null, "操作尚未确认。");
         }
         // disconnect() can block in platform network stacks; never run it on the main caller.
         if (conn != null) io.execute(() -> { try { conn.disconnect(); } catch (Throwable ignored) {} });

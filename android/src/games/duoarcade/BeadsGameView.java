@@ -1,5 +1,6 @@
 package games.duoarcade;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -9,6 +10,7 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.ViewConfiguration;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayDeque;
@@ -22,6 +24,7 @@ public final class BeadsGameView extends GameView {
     private static final int TOOL_BRUSH = 0;
     private static final int TOOL_PICK = 1;
     private static final int TOOL_ERASE = 2;
+    private static final String[] TOOL_LABELS = {"放豆", "取色", "橡皮"};
     private static final int[] NEIGHBOR_ROW = {-1, 1, 0, 0};
     private static final int[] NEIGHBOR_COL = {0, 0, -1, 1};
 
@@ -77,6 +80,7 @@ public final class BeadsGameView extends GameView {
     private final NetworkClient network;
     private final boolean online;
     private final int mySeat;
+    private final int touchSlop;
 
     // Board state
     private int gridSize = 12;
@@ -89,13 +93,18 @@ public final class BeadsGameView extends GameView {
     private final int[] placedCount = {0, 0};
     private final int[] partnerMark = {-1, -1};
     private int serverRound = -1;
+    private int highlightedCell = -1;
     private int referenceVersion;
     private boolean workshop;
+    private boolean starterReference;
+    private boolean fillingStarter;
     private int referenceSequence;
     private int submittedVersion;
     private int[] submittedTarget;
     private boolean completionShown;
+    private boolean savingSnapshot;
     private JSONArray signatures = new JSONArray().put("").put("");
+    private String beadFinish = "raw";
     private int[] remaining = new int[0];
     private String serverPhase = "";
     private String serverResult = null;
@@ -113,7 +122,7 @@ public final class BeadsGameView extends GameView {
 
     private Bitmap referencePreview;
     private final RectF previewBounds = new RectF();
-    private final RectF ghostBounds = new RectF();
+    private final RectF boardBounds = new RectF();
     private final Paint previewPaint = new Paint();
     private final Paint ghostPaint = new Paint();
     private int heldCell = -1;
@@ -125,6 +134,25 @@ public final class BeadsGameView extends GameView {
             activeStrokeEdits = null;
             finishStroke();
             floodFillBeads(index, selectedColor, stroke);
+        }
+    };
+    private int pressedBoardCell = -1;
+    private float boardPressX, boardPressY;
+    private boolean referencePress;
+    private float referencePressX, referencePressY;
+    private final Runnable showStarterMenu = () -> {
+        if (!referencePress || !starterReference || !canEdit()) return;
+        referencePress = false;
+        int round = serverRound, version = referenceVersion;
+        haptics.tick();
+        new AlertDialog.Builder(getContext()).setTitle("默认参考图")
+            .setItems(new String[] {"一键铺豆"}, (dialog, selection) -> fillStarter(round, version)).show();
+    };
+    private final Runnable fillPressedColor = () -> {
+        int index = pressedBoardCell;
+        pressedBoardCell = -1;
+        if (index >= 0 && canEdit() && target[index] == selectedColor) {
+            floodFillBeads(index, selectedColor, new ArrayList<>());
         }
     };
 
@@ -143,17 +171,21 @@ public final class BeadsGameView extends GameView {
     // UI Hit Rects
     private final RectF refPanelRect = new RectF();
     private final RectF boardViewport = new RectF();
+    private final RectF paletteViewport = new RectF();
     private final RectF btnUndo = new RectF();
     private final RectF btnPhoto = new RectF();
     private final RectF btnResetZoom = new RectF();
     private final RectF btnWork = new RectF();
+    private final RectF btnSnapshot = new RectF();
+    private final RectF btnProgress = new RectF();
     private final RectF[] toolBtns = new RectF[3];
     private final RectF[] emojiBtns = new RectF[4];
     private final List<Integer> activePaletteIndices = new ArrayList<>();
     private final List<RectF> swatchRects = new ArrayList<>();
-    private float paletteScrollY = 0f;
-    private boolean scrollingPalette = false;
-    private float lastPalTouchY = 0f;
+    private boolean portraitLayout;
+    private float paletteScroll;
+    private boolean palettePress, paletteMoved;
+    private float palettePressAxis, paletteStartScroll;
 
     // Paints
     private final Paint bgPaint = new Paint();
@@ -166,8 +198,12 @@ public final class BeadsGameView extends GameView {
         this.network = network;
         this.online = network != null && network.isOnline();
         this.mySeat = online ? network.getTicket().seat : 0;
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         workshop = !online || network.getTicket().beadWorkshop;
-        ghostPaint.setAlpha(94);
+        starterReference = workshop && !online;
+        previewPaint.setFilterBitmap(false);
+        ghostPaint.setFilterBitmap(false);
+        ghostPaint.setAlpha(176);
 
         bgPaint.setColor(Color.rgb(14, 18, 30));
         strokePaint.setStyle(Paint.Style.STROKE);
@@ -203,6 +239,7 @@ public final class BeadsGameView extends GameView {
 
     private void resetReference(int size, int[] colors, int[] pattern) {
         finishStroke();
+        resetTouch();
         gridSize = size;
         palette = colors;
         target = pattern;
@@ -215,8 +252,10 @@ public final class BeadsGameView extends GameView {
         partnerMark[0] = partnerMark[1] = -1;
         undoStack.clear();
         completionShown = false;
+        highlightedCell = -1;
         lastReaction = -1;
         signatures = new JSONArray().put("").put("");
+        beadFinish = "raw";
         popAnimCell = -1;
         selectedColor = 0;
         activeTool = TOOL_BRUSH;
@@ -236,6 +275,15 @@ public final class BeadsGameView extends GameView {
 
     int referenceVersion() { return referenceVersion; }
 
+    int serverRound() { return serverRound; }
+
+    boolean hasRoomWorks() {
+        NetworkClient.RoomTicket ticket = online ? network.getTicket() : null;
+        return ticket != null && ticket.beadSessions;
+    }
+
+    void setLocalFinish(String finish) { beadFinish = finish; }
+
     boolean hasBeadsPlaced() { return placedCount[0] + placedCount[1] > 0; }
 
     String replaceReference(int version, JSONObject json) {
@@ -253,6 +301,7 @@ public final class BeadsGameView extends GameView {
                 submittedTarget = reference.cells;
             } else {
                 referenceVersion++;
+                starterReference = false;
                 resetReference(BeadReference.SIZE, reference.palette, reference.cells);
                 if (host != null) host.onToast("已换成 96 × 96 参考图");
             }
@@ -278,22 +327,63 @@ public final class BeadsGameView extends GameView {
         if (!activePaletteIndices.isEmpty() && !activePaletteIndices.contains(selectedColor)) {
             selectedColor = activePaletteIndices.get(0);
         }
-        paletteScrollY = 0f;
+        paletteScroll = 0f;
     }
 
     @Override
     protected void onViewportChanged(int width, int height) {
+        finishStroke();
+        resetTouch();
+        boolean portrait = height > width;
+        if (portraitLayout != portrait) paletteScroll = 0f;
+        portraitLayout = portrait;
+        if (portraitLayout) layoutPortrait(width, height);
+        else layoutLandscape(width, height);
+        paletteScroll = clamp(paletteScroll, 0f, maxPaletteScroll());
+        clampPan();
+    }
+
+    private void layoutPortrait(int width, int height) {
+        float edge = 12f * dp;
+        float right = width - edge;
+        btnPhoto.set(right - 84f * dp, 9f * dp, right, 51f * dp);
+        refPanelRect.set(right - 76f * dp, 58f * dp, right, 134f * dp);
+        btnProgress.set(edge, 58f * dp, refPanelRect.left - 10f * dp, 98f * dp);
+        for (int i = 0; i < emojiBtns.length; i++) {
+            float left = edge + i * 37f * dp;
+            emojiBtns[i].set(left, 101f * dp, left + 33f * dp, 135f * dp);
+        }
+        boardViewport.set(edge, 148f * dp, right, height - 164f * dp);
+        btnResetZoom.set(right - 80f * dp, height - 157f * dp, right, height - 115f * dp);
+        btnWork.set(btnResetZoom);
+        btnSnapshot.set(btnResetZoom.left - 88f * dp, btnResetZoom.top, btnResetZoom.left - 6f * dp, btnResetZoom.bottom);
+        paletteViewport.set(edge, height - 108f * dp, right, height - 61f * dp);
+
+        float gap = 6f * dp;
+        float slot = (right - edge + gap) / (toolBtns.length + 1);
+        float top = height - 55f * dp;
+        for (int i = 0; i < toolBtns.length; i++) {
+            float left = edge + slot * i;
+            toolBtns[i].set(left, top, left + slot - gap, height - 8f * dp);
+        }
+        btnUndo.set(edge + slot * toolBtns.length, top, right, height - 8f * dp);
+    }
+
+    private void layoutLandscape(int width, int height) {
         float topH = 48f * dp;
         float leftPanelW = Math.min(156f * dp, width * 0.22f);
         float rightW = 86f * dp;
 
-        // Top action buttons (clean single row, with prominent Undo!)
         float btnY = 8f * dp;
-        float btnH = 32f * dp;
-        btnUndo.set(width - 324f * dp, btnY, width - 252f * dp, btnY + btnH);
-        btnPhoto.set(width - 246f * dp, btnY, width - 166f * dp, btnY + btnH);
-        btnResetZoom.set(width - 160f * dp, btnY, width - 96f * dp, btnY + btnH);
-        btnWork.set(width - 90f * dp, btnY, width - 10f * dp, btnY + btnH);
+        float right = width - 10f * dp;
+        float gap = 6f * dp;
+        float slot = Math.min(80f * dp, (right - 170f * dp - gap * 3) / 4f);
+        btnWork.set(right - slot, btnY, right, 40f * dp);
+        btnResetZoom.set(btnWork.left - gap - slot, btnY, btnWork.left - gap, 40f * dp);
+        btnPhoto.set(btnResetZoom.left - gap - slot, btnY, btnResetZoom.left - gap, 40f * dp);
+        btnUndo.set(btnPhoto.left - gap - slot, btnY, btnPhoto.left - gap, 40f * dp);
+        btnProgress.set(93f * dp, btnY, btnUndo.left - gap, 40f * dp);
+        btnSnapshot.set(btnWork);
 
         // Left side: Dedicated Reference Picture Comparison Panel on top + 2x2 simple tools below
         float refSize = Math.min(leftPanelW - 16f * dp, height * 0.44f);
@@ -317,7 +407,7 @@ public final class BeadsGameView extends GameView {
 
         // Main Bead Pegboard in center
         boardViewport.set(refPanelRect.right + 10f * dp, topH + 6f * dp, width - rightW - 8f * dp, height - 10f * dp);
-
+        paletteViewport.set(width - 82f * dp, 52f * dp, width - 8f * dp, height - 8f * dp);
     }
 
     @Override
@@ -331,6 +421,7 @@ public final class BeadsGameView extends GameView {
             int version = state.optInt("referenceVersion", 0);
             boolean roundChanged = round != serverRound;
             workshop = state.optBoolean("workshop", false);
+            starterReference = workshop && state.optBoolean("starterReference", false);
             if (roundChanged || version != referenceVersion || !workshop) {
                 JSONArray colors = state.optJSONArray("customPalette");
                 JSONArray pattern = state.optJSONArray("customTarget");
@@ -362,13 +453,14 @@ public final class BeadsGameView extends GameView {
             myReplayVote = me != null && me.optBoolean("vote", false);
             int myAck = me == null ? 0 : me.optInt("ack", 0);
             boolean playing = "playing".equals(serverPhase);
-            if (referenceSequence > 0 && (myAck >= referenceSequence || !playing || roundChanged)) {
+            boolean keepPending = playing || ("paused".equals(serverPhase) && network.keepsPausedBeads());
+            if (referenceSequence > 0 && (myAck >= referenceSequence || !keepPending || roundChanged)) {
                 boolean applied = !roundChanged && version > submittedVersion && Arrays.equals(target, submittedTarget);
                 if (host != null) host.onToast(applied ? "已为双方更换 96 × 96 参考图" : "新参考图未同步，请重试。");
                 referenceSequence = 0;
                 submittedTarget = null;
             }
-            if (!playing) clearPendingCells();
+            if (!keepPending) clearPendingCells();
 
             JSONArray arr = state.optJSONArray("cells");
             if (arr != null && arr.length() == cells.length) {
@@ -376,7 +468,7 @@ public final class BeadsGameView extends GameView {
                     int nv = arr.getInt(i);
                     if (nv < 0 || nv >= palette.length) continue;
                     int pendingSeq = pendingCellSeq[i];
-                    boolean waitingForLocal = playing && pendingSeq > myAck;
+                    boolean waitingForLocal = keepPending && pendingSeq > myAck;
                     if (waitingForLocal) continue;
                     boolean confirmedLocal = pendingSeq > 0 && pendingSeq <= myAck;
                     if (confirmedLocal) pendingCellSeq[i] = 0;
@@ -398,6 +490,7 @@ public final class BeadsGameView extends GameView {
             }
             JSONArray names = state.optJSONArray("signatures");
             if (names != null) signatures = names;
+            beadFinish = state.optString("finish", "raw");
             JSONObject react = state.optJSONObject("react");
             if (react != null && react.optInt("seat", mySeat) != mySeat) {
                 double stamp = react.optDouble("at", -1);
@@ -443,7 +536,28 @@ public final class BeadsGameView extends GameView {
     }
 
     private boolean canEdit() {
-        return !isComplete() && referenceSequence == 0 && (!online || "playing".equals(serverPhase));
+        return !isComplete() && !fillingStarter && referenceSequence == 0 && (!online
+            || "playing".equals(serverPhase) && network.canSendInput());
+    }
+
+    private void fillStarter(int round, int version) {
+        if (!starterReference || !canEdit() || round != serverRound || version != referenceVersion) return;
+        if (online) {
+            fillingStarter = true;
+            network.fillStarter(round, version, error -> {
+                fillingStarter = false;
+                if (error != null && host != null && isAttachedToWindow()) host.onToast(error);
+            });
+            return;
+        }
+        for (int i = 0; i < target.length; i++) {
+            if (target[i] == 0 || cells[i] == target[i]) continue;
+            cells[i] = target[i];
+            cellOwner[i] = mySeat;
+            placedCount[mySeat]++;
+            partnerMark[mySeat] = i;
+        }
+        recalcCorrect();
     }
 
     private void recalcCorrect() {
@@ -466,13 +580,43 @@ public final class BeadsGameView extends GameView {
     private void openCompletedWork() {
         if (host == null || !isComplete()) return;
         try {
-            JSONArray colors = new JSONArray(), picture = new JSONArray();
-            for (int color : palette) colors.put(String.format(Locale.US, "#%06x", color & 0xffffff));
-            for (int color : cells) picture.put(color);
-            host.onOpenBeadStudio(new JSONObject().put("size", gridSize).put("palette", colors)
-                .put("cells", picture).put("seat", online ? mySeat : -1)
-                .put("round", online ? serverRound : -1).put("signatures", signatures));
+            host.onOpenBeadStudio(artwork().put("seat", online ? mySeat : -1)
+                .put("round", online ? serverRound : -1).put("referenceVersion", referenceVersion)
+                .put("finish", beadFinish).put("signatures", signatures));
         } catch (org.json.JSONException ignored) { }
+    }
+
+    private JSONObject artwork() throws org.json.JSONException {
+        JSONArray colors = new JSONArray(), picture = new JSONArray();
+        for (int color : palette) colors.put(String.format(Locale.US, "#%06x", color & 0xffffff));
+        for (int color : cells) picture.put(color);
+        return new JSONObject().put("size", gridSize).put("palette", colors).put("cells", picture);
+    }
+
+    private void saveSnapshot() {
+        if (host == null || savingSnapshot) return;
+        try {
+            JSONArray guide = new JSONArray();
+            for (int color : target) guide.put(color);
+            JSONObject local = artwork().put("target", guide);
+            if (!online) {
+                host.onSaveBeadSnapshot(local, null);
+                return;
+            }
+            savingSnapshot = true;
+            network.saveBeads(serverRound, referenceVersion, (saved, error) -> {
+                savingSnapshot = false;
+                if (host == null) return;
+                JSONObject shared = saved == null ? null : saved.optJSONObject("artwork");
+                if (shared != null) {
+                    host.onSaveBeadSnapshot(shared, "进度已保存 · 房间码 " + saved.optString("code"));
+                } else {
+                    host.onSaveBeadSnapshot(local, error == null ? "共享进度暂未保存" : error);
+                }
+            });
+        } catch (org.json.JSONException e) {
+            host.onToast("无法读取当前豆板。");
+        }
     }
 
     private JSONObject beadEvent(String type, int color) throws org.json.JSONException {
@@ -633,7 +777,7 @@ public final class BeadsGameView extends GameView {
 
     private float getBaseCellSize() {
         float side = Math.min(boardViewport.width(), boardViewport.height()) - 12f * dp;
-        return Math.max(8f, side / gridSize);
+        return Math.max(1f, side / gridSize);
     }
 
     private int screenToCell(float sx, float sy) {
@@ -669,17 +813,50 @@ public final class BeadsGameView extends GameView {
         panY = clamp(panY, -v, v);
     }
 
+    private boolean needsPhoneFocus() {
+        return portraitLayout && gridSize >= 32 && zoom < 10f && getBaseCellSize() * zoom < 18f * dp;
+    }
+
+    private void focusBoard(float x, float y) {
+        float next = Math.max(zoom, Math.min(10f, 26f * dp / getBaseCellSize()));
+        float factor = next / zoom;
+        panX = (boardViewport.centerX() + panX - x) * factor;
+        panY = (boardViewport.centerY() + panY - y) * factor;
+        zoom = next;
+        clampPan();
+        haptics.tick();
+    }
+
+    private void focusMissingBead() {
+        if (correctCount >= totalTarget) return;
+        for (int step = 1; step <= target.length; step++) {
+            int index = (highlightedCell + step) % target.length;
+            if (target[index] == 0 || cells[index] == target[index]) continue;
+            highlightedCell = index;
+            selectTargetColor(index);
+            zoom = workshop ? clamp(20f * dp / getBaseCellSize(), 1f, 10f) : 1f;
+            float cell = getBaseCellSize() * zoom;
+            panX = (gridSize / 2f - index % gridSize - .5f) * cell;
+            panY = (gridSize / 2f - index / gridSize - .5f) * cell;
+            clampPan();
+            haptics.tick();
+            return;
+        }
+    }
+
     @Override
     protected void renderGame(Canvas c, int width, int height) {
         c.drawRect(0, 0, width, height, bgPaint);
-        renderPegboardWorkspace(c, width, height);
+        drawPegboard(c);
+        drawReferenceComparisonPanel(c);
+        if (portraitLayout) drawPortraitHeader(c, width);
+        else drawLandscapeHeader(c);
+        drawTools(c);
+        drawReactions(c);
+        drawColorCardDock(c);
     }
 
-    private void renderPegboardWorkspace(Canvas c, int width, int height) {
-        // 1. Left Reference Comparison Panel (原图 / 像素对照区)
-        drawReferenceComparisonPanel(c);
-
-        // 2. Center Zoomable/Pannable Pegboard
+    private void drawPegboard(Canvas c) {
         c.save();
         c.clipRect(boardViewport);
         solidPaint.setColor(Color.rgb(20, 27, 44));
@@ -689,18 +866,18 @@ public final class BeadsGameView extends GameView {
         float boardPx = cellSz * gridSize;
         float left = boardViewport.centerX() - boardPx * 0.5f + panX;
         float top = boardViewport.centerY() - boardPx * 0.5f + panY;
+        boardBounds.set(left, top, left + boardPx, top + boardPx);
 
-        solidPaint.setColor(Color.rgb(29, 38, 58));
+        solidPaint.setColor(Color.rgb(75, 63, 92));
         c.drawRoundRect(left - 6f * dp, top - 6f * dp, left + boardPx + 6f * dp, top + boardPx + 6f * dp, 10f * dp, 10f * dp, solidPaint);
+        solidPaint.setColor(Color.rgb(174, 162, 184));
+        c.drawRect(left, top, left + boardPx, top + boardPx, solidPaint);
 
-        if (showGhost) {
-            ghostBounds.set(left, top, left + boardPx, top + boardPx);
-            c.drawBitmap(referencePreview, null, ghostBounds, ghostPaint);
-        }
+        if (showGhost) c.drawBitmap(referencePreview, null, boardBounds, ghostPaint);
 
         // Coarse guide lines stay legible at the overview zoom.
-        strokePaint.setStrokeWidth(dp);
-        strokePaint.setColor(Color.argb(42, 160, 190, 235));
+        strokePaint.setStrokeWidth(0.65f * dp);
+        strokePaint.setColor(Color.argb(43, 47, 32, 58));
         int group = workshop ? (cellSz >= 8f * dp ? 4 : 8) : 4;
         for (int g = group; g < gridSize; g += group) {
             c.drawLine(left + g * cellSz, top, left + g * cellSz, top + boardPx, strokePaint);
@@ -708,13 +885,10 @@ public final class BeadsGameView extends GameView {
         }
         float centerBoardX = left + boardPx * 0.5f;
         float centerBoardY = top + boardPx * 0.5f;
-        strokePaint.setStrokeWidth(1.6f * dp);
-        strokePaint.setColor(Color.argb(150, 255, 196, 112));
+        strokePaint.setStrokeWidth(dp);
+        strokePaint.setColor(Color.argb(120, 255, 245, 231));
         c.drawLine(centerBoardX - cellSz * 0.45f, centerBoardY, centerBoardX + cellSz * 0.45f, centerBoardY, strokePaint);
         c.drawLine(centerBoardX, centerBoardY - cellSz * 0.45f, centerBoardX, centerBoardY + cellSz * 0.45f, strokePaint);
-        solidPaint.setColor(Color.argb(215, 255, 206, 120));
-        c.drawCircle(centerBoardX, centerBoardY, Math.max(2.6f * dp, cellSz * 0.13f), solidPaint);
-
         int firstRow = Math.max(0, (int) Math.floor((boardViewport.top - top) / cellSz));
         int lastRow = Math.min(gridSize, (int) Math.ceil((boardViewport.bottom - top) / cellSz));
         int firstCol = Math.max(0, (int) Math.floor((boardViewport.left - left) / cellSz));
@@ -727,19 +901,25 @@ public final class BeadsGameView extends GameView {
                 float cy = top + (r + 0.5f) * cellSz;
                 int placed = cells[idx];
                 if (placed == 0 && cellSz >= 4f * dp) {
-                    solidPaint.setColor(Color.argb(128, 12, 15, 25));
+                    solidPaint.setColor(Color.argb(125, 38, 27, 50));
                     c.drawCircle(cx, cy, cellSz * 0.13f, solidPaint);
                 }
 
                 if (placed > 0 && placed < palette.length) {
                     float pop = (idx == popAnimCell) ? (1f + popAnimTimer * 0.22f) : 1f;
                     float rad = cellSz * 0.44f * pop;
+                    if (cellSz >= 7f * dp) {
+                        solidPaint.setColor(Color.argb(96, 46, 34, 58));
+                        c.drawCircle(cx, cy + rad * 0.18f, rad, solidPaint);
+                    }
                     solidPaint.setColor(palette[placed]);
                     c.drawCircle(cx, cy, rad, solidPaint);
-                    solidPaint.setColor(Color.rgb(22, 29, 46));
+                    solidPaint.setColor(Color.rgb(57, 44, 68));
                     c.drawCircle(cx, cy, rad * 0.30f, solidPaint);
-                    solidPaint.setColor(Color.argb(95, 255, 255, 255));
-                    c.drawCircle(cx - rad * 0.25f, cy - rad * 0.25f, rad * 0.16f, solidPaint);
+                    if (cellSz >= 7f * dp) {
+                        solidPaint.setColor(Color.argb(118, 255, 247, 233));
+                        c.drawCircle(cx - rad * 0.38f, cy - rad * 0.38f, rad * 0.17f, solidPaint);
+                    }
                 }
 
                 int other = 1 - mySeat;
@@ -748,53 +928,124 @@ public final class BeadsGameView extends GameView {
                     strokePaint.setColor(Color.rgb(255, 198, 102));
                     c.drawRect(cx - cellSz * 0.48f, cy - cellSz * 0.48f, cx + cellSz * 0.48f, cy + cellSz * 0.48f, strokePaint);
                 }
+                if (highlightedCell == idx && placed != target[idx]) {
+                    strokePaint.setStrokeWidth(2f * dp);
+                    strokePaint.setColor(Color.rgb(215, 255, 164));
+                    float radius = cellSz * .51f;
+                    c.drawRect(cx - radius, cy - radius, cx + radius, cy + radius, strokePaint);
+                }
             }
         }
         c.restore();
+    }
 
-        // Floating Co-op Emojis
+    private void drawPortraitHeader(Canvas c, int width) {
+        backBtnRect.set(12f * dp, 9f * dp, 86f * dp, 51f * dp);
+        drawTopPill(c, backBtnRect, "‹ 返回", Color.rgb(28, 38, 63), Color.WHITE);
+        textPaint.setTextSize(18f * dp);
+        textPaint.setColor(Color.WHITE);
+        c.drawText("拼豆工坊", width / 2f, 37f * dp, textPaint);
+
+        float left = 12f * dp, right = refPanelRect.left - 10f * dp;
+        solidPaint.setColor(Color.rgb(23, 32, 53));
+        c.drawRoundRect(left, 58f * dp, right, 134f * dp, 13f * dp, 13f * dp, solidPaint);
+        float inset = left + 12f * dp;
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        textPaint.setTextSize(16f * dp);
+        textPaint.setColor(Color.rgb(253, 225, 239));
+        c.drawText(correctCount + " / " + totalTarget + " 颗", inset, 82f * dp, textPaint);
+        if (correctCount < totalTarget && btnProgress.width() >= 160f * dp) {
+            textPaint.setTextAlign(Paint.Align.RIGHT);
+            textPaint.setTextSize(10.5f * dp);
+            c.drawText("找漏豆", right - 12f * dp, 81f * dp, textPaint);
+            textPaint.setTextAlign(Paint.Align.LEFT);
+        }
+        drawProgressTrack(c, inset, 91f * dp, right - 12f * dp, 4f * dp);
+        if (!online) {
+            textPaint.setTextSize(11.5f * dp);
+            textPaint.setColor(Color.rgb(173, 191, 220));
+            c.drawText(gridSize + " × " + gridSize + " 格", inset, 119f * dp, textPaint);
+        }
+
+        textPaint.setTextSize(11.5f * dp);
+        textPaint.setColor(Color.rgb(180, 197, 222));
+        String hint = needsPhoneFocus() ? "点图案定位放大"
+            : workshop ? "双指移动 · 长按连填" : "双指移动或缩放";
+        c.drawText(hint, left + 2f * dp, btnResetZoom.centerY() + 4f * dp, textPaint);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        drawWorkActions(c);
+    }
+
+    private void drawLandscapeHeader(Canvas c) {
+        drawBackButton(c, 10f * dp, 8f * dp);
+        solidPaint.setColor(Color.rgb(25, 33, 55));
+        c.drawRoundRect(btnProgress, 10f * dp, 10f * dp, solidPaint);
+        textPaint.setTextSize(11.5f * dp);
+        textPaint.setColor(Color.rgb(247, 166, 209));
+        c.drawText(correctCount + " / " + totalTarget, btnProgress.centerX(), btnProgress.top + 13f * dp, textPaint);
+        textPaint.setTextSize(9.5f * dp);
+        textPaint.setColor(Color.rgb(187, 201, 225));
+        int missing = totalTarget - correctCount;
+        String detail = missing > 0 ? "找漏豆 · " + missing : isComplete() ? "已完成" : "同步中";
+        c.drawText(detail, btnProgress.centerX(), btnProgress.top + 25f * dp, textPaint);
+        float halfTrack = Math.min(52f * dp, (btnProgress.width() - 16f * dp) * .5f);
+        drawProgressTrack(c, btnProgress.centerX() - halfTrack, btnProgress.bottom - 3.5f * dp,
+            btnProgress.centerX() + halfTrack, 1.5f * dp);
+        drawWorkActions(c);
+        textPaint.setTextSize(10.5f * dp);
+        textPaint.setColor(Color.rgb(176, 187, 214));
+        if (workshop) c.drawText("长按可连填同色", refPanelRect.centerX(), toolBtns[0].bottom + 16f * dp, textPaint);
+    }
+
+    private void drawProgressTrack(Canvas c, float left, float top, float right, float height) {
+        solidPaint.setColor(Color.rgb(51, 61, 86));
+        c.drawRoundRect(left, top, right, top + height, height / 2f, height / 2f, solidPaint);
+        if (correctCount > 0 && totalTarget > 0) {
+            solidPaint.setColor(Color.rgb(247, 166, 209));
+            float end = left + (right - left) * correctCount / totalTarget;
+            c.drawRoundRect(left, top, end, top + height, height / 2f, height / 2f, solidPaint);
+        }
+    }
+
+    private void drawWorkActions(Canvas c) {
+        boolean completed = isComplete();
+        if (workshop || completed) {
+            String change = completed ? (myReplayVote ? "等搭档" : "再拼一次")
+                : referenceSequence > 0 ? "同步中" : "换参考图";
+            drawTopPill(c, btnPhoto, change, Color.rgb(58, 60, 96), Color.WHITE);
+        }
+        if (!portraitLayout || !completed) {
+            String zoomLabel = zoom > 1f ? portraitLayout ? "全图" : "复位" : "放大";
+            drawTopPill(c, btnResetZoom, zoomLabel, Color.rgb(40, 52, 78), Color.WHITE);
+        }
+        if (completed) drawTopPill(c, btnWork, "烫豆成品", Color.rgb(247, 144, 198), Color.rgb(18, 22, 34));
+        else drawTopPill(c, btnSnapshot, savingSnapshot ? "保存中" : "保存快照",
+            Color.rgb(58, 60, 96), Color.WHITE);
+    }
+
+    private void drawTools(Canvas c) {
+        for (int i = 0; i < toolBtns.length; i++) {
+            boolean sel = activeTool == i;
+            solidPaint.setColor(sel ? Color.rgb(207, 247, 148) : Color.rgb(26, 35, 56));
+            float radius = (portraitLayout ? 13f : 9f) * dp;
+            c.drawRoundRect(toolBtns[i], radius, radius, solidPaint);
+            textPaint.setTextSize((portraitLayout ? 14f : 11.5f) * dp);
+            textPaint.setColor(sel ? Color.rgb(16, 22, 34) : Color.rgb(200, 215, 238));
+            c.drawText(TOOL_LABELS[i], toolBtns[i].centerX(), toolBtns[i].centerY() + 4f * dp, textPaint);
+        }
+        boolean canUndo = canEdit() && !undoStack.isEmpty();
+        drawTopPill(c, btnUndo, "撤回", canUndo ? Color.rgb(66, 84, 122) : Color.rgb(32, 40, 58),
+            canUndo ? Color.WHITE : Color.rgb(110, 125, 150));
+    }
+
+    private void drawReactions(Canvas c) {
         textPaint.setTextSize(22f * dp);
         for (FloatingEmoji fe : emojis) {
             textPaint.setColor(Color.argb((int) (Math.min(1f, fe.life) * 255), 255, 255, 255));
             c.drawText(fe.text, fe.x, fe.y, textPaint);
         }
 
-        // Top Bar
-        drawBackButton(c, 10f * dp, 8f * dp);
-        textPaint.setTextSize(12.5f * dp);
-        textPaint.setColor(Color.rgb(247, 166, 209));
-        int pct = totalTarget > 0 ? Math.round(correctCount * 100f / totalTarget) : 0;
-        c.drawText("进度 " + correctCount + "/" + totalTarget + " (" + pct + "%)", width * 0.28f, 29f * dp, textPaint);
-
-        boolean editable = canEdit();
-        boolean completed = isComplete();
-        boolean canUndo = editable && !undoStack.isEmpty();
-        drawTopPill(c, btnUndo, "撤回", canUndo ? Color.rgb(66, 84, 122) : Color.rgb(32, 40, 58),
-            canUndo ? Color.WHITE : Color.rgb(110, 125, 150));
-        if (workshop || completed) {
-            String change = completed ? (myReplayVote ? "等搭档" : "再拼一次")
-                : referenceSequence > 0 ? "同步中" : "换参考图";
-            drawTopPill(c, btnPhoto, change, Color.rgb(58, 60, 96), Color.WHITE);
-        }
-        drawTopPill(c, btnResetZoom, zoom > 1f ? "复位" : "放大", Color.rgb(40, 52, 78), Color.WHITE);
-        if (completed) drawTopPill(c, btnWork, "保存作品", Color.rgb(247, 144, 198), Color.rgb(18, 22, 34));
-
-        String[] toolLabels = {"放豆", "取色", "橡皮"};
-        for (int i = 0; i < 3; i++) {
-            boolean sel = activeTool == i;
-            solidPaint.setColor(sel ? Color.rgb(207, 247, 148) : Color.rgb(26, 35, 56));
-            c.drawRoundRect(toolBtns[i], 9f * dp, 9f * dp, solidPaint);
-            textPaint.setTextSize(11.5f * dp);
-            textPaint.setColor(sel ? Color.rgb(16, 22, 34) : Color.rgb(200, 215, 238));
-            c.drawText(toolLabels[i], toolBtns[i].centerX(), toolBtns[i].centerY() + 4f * dp, textPaint);
-        }
-
-        textPaint.setTextSize(10.5f * dp);
-        textPaint.setColor(Color.rgb(176, 187, 214));
-        if (workshop) c.drawText("长按可连填同色", refPanelRect.centerX(), toolBtns[0].bottom + 16f * dp, textPaint);
-
-        // Quick reactions are available in shared rooms.
-        for (int i = 0; online && i < 4; i++) {
+        for (int i = 0; online && i < emojiBtns.length; i++) {
             solidPaint.setColor(Color.argb(170, 26, 35, 56));
             c.drawRoundRect(emojiBtns[i], 10f * dp, 10f * dp, solidPaint);
             textPaint.setTextSize(14f * dp);
@@ -802,8 +1053,6 @@ public final class BeadsGameView extends GameView {
             c.drawText(EMOJIS[i], emojiBtns[i].centerX(), emojiBtns[i].centerY() + 5f * dp, textPaint);
         }
 
-        // Right Color Card
-        drawColorCardDock(c, width, height);
     }
 
     private void drawReferenceComparisonPanel(Canvas c) {
@@ -818,24 +1067,47 @@ public final class BeadsGameView extends GameView {
         solidPaint.setColor(Color.rgb(255, 246, 233));
         c.drawRoundRect(previewBounds, 7f * dp, 7f * dp, solidPaint);
         c.drawBitmap(referencePreview, null, previewBounds, previewPaint);
-        textPaint.setTextSize(10f * dp);
-        textPaint.setColor(Color.rgb(175, 200, 232));
-        c.drawText(gridSize + " × " + gridSize + " 参考图 · 显隐底图",
-            refPanelRect.centerX(), refPanelRect.bottom + 13f * dp, textPaint);
+        if (!portraitLayout) {
+            textPaint.setTextSize(10f * dp);
+            textPaint.setColor(Color.rgb(175, 200, 232));
+            c.drawText(gridSize + " × " + gridSize + " 参考图 · 显隐底图",
+                refPanelRect.centerX(), refPanelRect.bottom + 13f * dp, textPaint);
+        } else if (zoom > 1f) {
+            float scale = previewBounds.width() / boardBounds.width();
+            float left = previewBounds.left + Math.max(0f, boardViewport.left - boardBounds.left) * scale;
+            float top = previewBounds.top + Math.max(0f, boardViewport.top - boardBounds.top) * scale;
+            float right = previewBounds.right - Math.max(0f, boardBounds.right - boardViewport.right) * scale;
+            float bottom = previewBounds.bottom - Math.max(0f, boardBounds.bottom - boardViewport.bottom) * scale;
+            strokePaint.setStrokeWidth(1.5f * dp);
+            strokePaint.setColor(Color.rgb(118, 73, 140));
+            c.drawRect(left, top, right, bottom, strokePaint);
+        }
     }
 
-    private void drawColorCardDock(Canvas c, int width, int height) {
-        float left = width - 82f * dp;
-        float top = 52f * dp;
-        c.save();
-        c.clipRect(left, top, width - 6f * dp, height - 8f * dp);
+    private float paletteStep() { return (portraitLayout ? 66f : 44f) * dp; }
 
-        float itemH = 38f * dp;
+    private float maxPaletteScroll() {
+        float span = portraitLayout ? paletteViewport.width() : paletteViewport.height();
+        return Math.max(0f, activePaletteIndices.size() * paletteStep() - 6f * dp - span);
+    }
+
+    private void drawColorCardDock(Canvas c) {
+        c.save();
+        c.clipRect(paletteViewport);
+
+        float step = paletteStep();
         for (int i = 0; i < activePaletteIndices.size(); i++) {
             int cIdx = activePaletteIndices.get(i);
-            float y = top + i * (itemH + 6f * dp) - paletteScrollY;
+            float offset = i * step - paletteScroll;
             RectF r = swatchRects.get(i);
-            r.set(left, y, width - 10f * dp, y + itemH);
+            if (portraitLayout) {
+                float left = paletteViewport.left + offset;
+                r.set(left, paletteViewport.top + dp, left + step - 6f * dp, paletteViewport.bottom - dp);
+            } else {
+                float top = paletteViewport.top + offset;
+                r.set(paletteViewport.left, top, paletteViewport.right - 2f * dp, top + step - 6f * dp);
+            }
+            if (!RectF.intersects(r, paletteViewport)) continue;
 
             boolean sel = (selectedColor == cIdx && activeTool != TOOL_ERASE);
             solidPaint.setColor(sel ? Color.rgb(52, 68, 104) : Color.rgb(24, 32, 50));
@@ -854,7 +1126,8 @@ public final class BeadsGameView extends GameView {
             int rem = remaining[cIdx];
             textPaint.setTextSize(10.5f * dp);
             textPaint.setColor(rem == 0 ? Color.rgb(110, 230, 150) : Color.WHITE);
-            c.drawText(rem == 0 ? "✓" : Integer.toString(rem), r.left + 46f * dp, r.centerY() + 4f * dp, textPaint);
+            c.drawText(rem == 0 ? "✓" : Integer.toString(rem), r.left + (portraitLayout ? 42f : 46f) * dp,
+                r.centerY() + 4f * dp, textPaint);
         }
         c.restore();
     }
@@ -877,6 +1150,34 @@ public final class BeadsGameView extends GameView {
         }
     }
 
+    private void cancelBoardPress() {
+        removeCallbacks(fillPressedColor);
+        pressedBoardCell = -1;
+    }
+
+    private void cancelReferencePress() {
+        removeCallbacks(showStarterMenu);
+        referencePress = false;
+    }
+
+    private void resetTouch() {
+        cancelBoardPress();
+        cancelReferencePress();
+        isPanning = false;
+        palettePress = false;
+        paletteMoved = false;
+    }
+
+    private void chooseSwatch(float x, float y) {
+        for (int i = 0; i < swatchRects.size(); i++) {
+            if (!swatchRects.get(i).contains(x, y)) continue;
+            selectedColor = activePaletteIndices.get(i);
+            activeTool = TOOL_BRUSH;
+            haptics.tick();
+            break;
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         scaleDetector.onTouchEvent(e);
@@ -885,6 +1186,9 @@ public final class BeadsGameView extends GameView {
 
         if (e.getPointerCount() >= 2) {
             finishStroke();
+            cancelBoardPress();
+            cancelReferencePress();
+            palettePress = false;
             if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_MOVE) {
                 float cx = (e.getX(0) + e.getX(1)) * 0.5f;
                 float cy = (e.getY(0) + e.getY(1)) * 0.5f;
@@ -901,36 +1205,62 @@ public final class BeadsGameView extends GameView {
         }
 
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (action == MotionEvent.ACTION_UP) {
+                if (referencePress && refPanelRect.contains(x, y)) {
+                    showGhost = !showGhost;
+                    haptics.tick();
+                }
+                if (palettePress && !paletteMoved && paletteViewport.contains(x, y)) chooseSwatch(x, y);
+                if (pressedBoardCell >= 0 && boardViewport.contains(x, y)) {
+                    if (needsPhoneFocus()) focusBoard(boardPressX, boardPressY);
+                    else if (canEdit()) startStroke(pressedBoardCell);
+                } else if (activeStrokeEdits != null && !isPanning) continueStroke(x, y);
+            }
             finishStroke();
-            isPanning = false;
-            scrollingPalette = false;
+            resetTouch();
             return true;
         }
         if (action == MotionEvent.ACTION_DOWN) {
             isPanning = false;
             if (hitBackButton(x, y)) return true;
+            if (btnProgress.contains(x, y)) {
+                if (canEdit()) focusMissingBead();
+                return true;
+            }
             if (btnUndo.contains(x, y)) {
                 if (canEdit()) performMyUndo();
                 return true;
             }
             if (btnPhoto.contains(x, y) && (workshop || isComplete())) {
                 if (isComplete()) replayWork();
-                else if (canEdit() && host != null) host.onChooseBeadReference();
-                return true;
-            }
-            if (btnResetZoom.contains(x, y)) {
-                if (zoom > 1f) resetZoom();
-                else setZoom(workshop ? 4f : 2f, boardViewport.centerX(), boardViewport.centerY());
-                haptics.tick();
+                else if (host != null && (canEdit() || hasRoomWorks() && serverRound > 0)) host.onChooseBeadReference();
                 return true;
             }
             if (btnWork.contains(x, y) && isComplete()) {
                 openCompletedWork();
                 return true;
             }
+            if (btnSnapshot.contains(x, y) && !isComplete()) {
+                saveSnapshot();
+                return true;
+            }
+            if (btnResetZoom.contains(x, y)) {
+                if (zoom > 1f) {
+                    resetZoom();
+                    haptics.tick();
+                } else if (portraitLayout && workshop) {
+                    focusBoard(boardViewport.centerX(), boardViewport.centerY());
+                } else {
+                    setZoom(workshop ? 4f : 2f, boardViewport.centerX(), boardViewport.centerY());
+                    haptics.tick();
+                }
+                return true;
+            }
             if (refPanelRect.contains(x, y)) {
-                showGhost = !showGhost;
-                haptics.tick();
+                referencePress = true;
+                referencePressX = x;
+                referencePressY = y;
+                if (starterReference && canEdit()) postDelayed(showStarterMenu, ViewConfiguration.getLongPressTimeout());
                 return true;
             }
             for (int i = 0; i < toolBtns.length; i++) {
@@ -950,49 +1280,78 @@ public final class BeadsGameView extends GameView {
                     return true;
                 }
             }
-            if (x >= getWidth() - 84f * dp && y >= 50f * dp) {
-                scrollingPalette = true;
-                lastPalTouchY = y;
-                for (int i = 0; i < swatchRects.size(); i++) {
-                    if (swatchRects.get(i).contains(x, y)) {
-                        selectedColor = activePaletteIndices.get(i);
-                        activeTool = TOOL_BRUSH;
-                        haptics.tick();
-                        return true;
-                    }
-                }
+            if (paletteViewport.contains(x, y)) {
+                palettePress = true;
+                palettePressAxis = portraitLayout ? x : y;
+                paletteStartScroll = paletteScroll;
                 return true;
             }
-            if (canEdit() && boardViewport.contains(x, y)) {
-                startStroke(screenToCell(x, y));
+            if (boardViewport.contains(x, y)) {
+                int index = screenToCell(x, y);
+                if (index < 0) return true;
+                if (portraitLayout && (canEdit() || needsPhoneFocus())) {
+                    pressedBoardCell = index;
+                    boardPressX = x;
+                    boardPressY = y;
+                    if (canEdit() && !needsPhoneFocus() && workshop && activeTool == TOOL_BRUSH
+                        && target[index] == selectedColor) {
+                        postDelayed(fillPressedColor, 460L);
+                    }
+                } else if (canEdit()) startStroke(index);
                 return true;
             }
         }
 
-        if (action == MotionEvent.ACTION_MOVE && scrollingPalette) {
-            float dy = y - lastPalTouchY;
-            lastPalTouchY = y;
-            float maxScroll = Math.max(0f, activePaletteIndices.size() * 44f * dp - (getHeight() - 70f * dp));
-            paletteScrollY = clamp(paletteScrollY - dy, 0f, maxScroll);
-        } else if (action == MotionEvent.ACTION_MOVE && activeStrokeEdits != null && !isPanning) {
-            int index = boardViewport.contains(x, y) ? screenToCell(x, y) : -1;
-            if (index != heldCell) removeCallbacks(fillHeldColor);
-            if (index >= 0) {
-                int color = activeTool == TOOL_ERASE ? 0 : selectedColor;
-                if (strokeCell < 0) placeSingleBead(index, color, activeStrokeEdits);
-                else dragBeads(strokeCell, index, color);
-            }
-            strokeCell = index;
+        if (action != MotionEvent.ACTION_MOVE) return true;
+        if (referencePress) {
+            if (!refPanelRect.contains(x, y) || Math.abs(x - referencePressX) > touchSlop
+                    || Math.abs(y - referencePressY) > touchSlop) cancelReferencePress();
+            return true;
         }
+        if (palettePress) {
+            float delta = (portraitLayout ? x : y) - palettePressAxis;
+            if (paletteMoved || Math.abs(delta) > touchSlop) {
+                paletteMoved = true;
+                paletteScroll = clamp(paletteStartScroll - delta, 0f, maxPaletteScroll());
+            }
+            return true;
+        }
+        if (pressedBoardCell >= 0 && (Math.abs(x - boardPressX) > touchSlop || Math.abs(y - boardPressY) > touchSlop)) {
+            int index = pressedBoardCell;
+            cancelBoardPress();
+            if (canEdit() && !needsPhoneFocus()) startStroke(index);
+        }
+        if (activeStrokeEdits != null && !isPanning) continueStroke(x, y);
         return true;
+    }
+
+    private void continueStroke(float x, float y) {
+        int index = boardViewport.contains(x, y) ? screenToCell(x, y) : -1;
+        if (index != heldCell) removeCallbacks(fillHeldColor);
+        if (index >= 0) {
+            int color = activeTool == TOOL_ERASE ? 0 : selectedColor;
+            if (strokeCell < 0) placeSingleBead(index, color, activeStrokeEdits);
+            else dragBeads(strokeCell, index, color);
+        }
+        strokeCell = index;
+    }
+
+    private void selectTargetColor(int index) {
+        selectedColor = target[index];
+        activeTool = TOOL_BRUSH;
+        int swatch = activePaletteIndices.indexOf(selectedColor);
+        if (swatch < 0) return;
+        float start = swatch * paletteStep();
+        float end = start + paletteStep() - 6f * dp;
+        float visible = portraitLayout ? paletteViewport.width() : paletteViewport.height();
+        paletteScroll = clamp(Math.min(start, Math.max(paletteScroll, end - visible)), 0f, maxPaletteScroll());
     }
 
     private void startStroke(int index) {
         if (index < 0) return;
         if (activeTool == TOOL_PICK) {
             if (target[index] > 0) {
-                selectedColor = target[index];
-                activeTool = TOOL_BRUSH;
+                selectTargetColor(index);
                 haptics.tick();
             }
             return;
@@ -1024,7 +1383,7 @@ public final class BeadsGameView extends GameView {
             referenceVersion++;
             resetReference(gridSize, palette, target);
         } else if (!myReplayVote) {
-            network.sendReplay();
+            network.sendReplay(referenceVersion);
         }
         haptics.tick();
     }
@@ -1033,6 +1392,7 @@ public final class BeadsGameView extends GameView {
     public void onDestroy() {
         super.onDestroy();
         finishStroke();
+        resetTouch();
         host = null;
         if (referencePreview != null) referencePreview.recycle();
     }

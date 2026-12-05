@@ -67,79 +67,58 @@ public final class LobbyView extends FrameLayout {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(12), dp(18), dp(12));
 
-        // Top Header Bar
-        LinearLayout header = new LinearLayout(ctx);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, 0, 0, dp(10));
-
-        LinearLayout titleCol = new LinearLayout(ctx);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(ctx);
         title.setText("双人街机厅");
-        title.setTextSize(22);
+        title.setTextSize(25);
         title.setTextColor(TEXT_PRIMARY);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        titleCol.addView(title);
+        root.addView(title);
 
         serverStatusLabel = new TextView(ctx);
         serverStatusLabel.setTextSize(11);
         serverStatusLabel.setTextColor(TEXT_MUTED);
         updateServerLabel();
-        titleCol.addView(serverStatusLabel);
-        header.addView(titleCol, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(serverStatusLabel);
 
+        LinearLayout roomActions = new LinearLayout(ctx);
+        roomActions.setOrientation(LinearLayout.HORIZONTAL);
+        roomActions.setPadding(0, dp(12), 0, dp(12));
         Button btnJoin = makePillButton(ctx, "输入房间码加入", Color.rgb(34, 49, 77), Color.rgb(132, 188, 255));
         btnJoin.setOnClickListener(v -> {
             haptics.tick();
             showJoinDialog(ctx);
         });
-        LinearLayout.LayoutParams joinLp = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(36));
+        LinearLayout.LayoutParams joinLp = new LinearLayout.LayoutParams(0, dp(46), 1.35f);
         joinLp.rightMargin = dp(8);
-        header.addView(btnJoin, joinLp);
+        roomActions.addView(btnJoin, joinLp);
 
         Button btnServer = makePillButton(ctx, "联机设置", Color.rgb(34, 49, 77), Color.rgb(207, 247, 148));
         btnServer.setOnClickListener(v -> {
             haptics.tick();
             showServerDialog(ctx);
         });
-        header.addView(btnServer, new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)));
+        roomActions.addView(btnServer, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        root.addView(roomActions);
 
-        root.addView(header);
-
-        // Scrollable 2x2 Grid of 4 Flagship Games
         ScrollView scroll = new ScrollView(ctx);
-        scroll.setFillViewport(true);
-        LinearLayout grid = new LinearLayout(ctx);
-        grid.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout row1 = new LinearLayout(ctx);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.addView(makeGameCard(ctx, "beads", "拼豆工坊", "照着 96 × 96 像素参考图，拼出自己的作品。",
-            Color.rgb(247, 144, 198), "合作创作"), cardLp(true));
-        row1.addView(makeGameCard(ctx, "hockey", "霓虹气垫球", "1:1 触控球槌 · 震动打击感 · 粒子光尾对决",
-            Color.rgb(92, 204, 255), "双人对战"), cardLp(false));
-        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
-        r1Lp.bottomMargin = dp(10);
-        grid.addView(row1, r1Lp);
-
-        LinearLayout row2 = new LinearLayout(ctx);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(makeGameCard(ctx, "carry", "双人抬棺", "物理浮空摇摆 · 灵动步伐 · 障碍交互体验",
-            Color.rgb(184, 166, 255), "双人合作"), cardLp(true));
-        row2.addView(makeGameCard(ctx, "pool", "台球大师", "全程射线幽灵球 · 拉杆蓄力 · 真实撞击",
-            Color.rgb(98, 224, 166), "双人对战"), cardLp(false));
-        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
-        grid.addView(row2, r2Lp);
-
-        scroll.addView(grid, new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        LinearLayout games = new LinearLayout(ctx);
+        games.setOrientation(LinearLayout.VERTICAL);
+        games.addView(makeGameCard(ctx, "beads", "拼豆工坊", "照着 96 × 96 像素参考图，拼出自己的作品。",
+            Color.rgb(247, 144, 198), "合作创作"), cardLp());
+        games.addView(makeGameCard(ctx, "hockey", "霓虹气垫球", "滑动球槌，把球打进对方球门。",
+            Color.rgb(92, 204, 255), "双人对战"), cardLp());
+        games.addView(makeGameCard(ctx, "carry", "双人抬棺", "跟搭档配合步伐，扶稳棺木走到终点。",
+            Color.rgb(184, 166, 255), "双人合作"), cardLp());
+        games.addView(makeGameCard(ctx, "pool", "台球大师", "对准球袋，拉杆蓄力后出杆。",
+            Color.rgb(98, 224, 166), "双人对战"), cardLp());
+        scroll.addView(games, new ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
         addView(root, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
     }
 
-    private LinearLayout.LayoutParams cardLp(boolean isLeft) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f);
-        if (isLeft) lp.rightMargin = dp(10);
+    private LinearLayout.LayoutParams cardLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
         return lp;
     }
 
@@ -181,7 +160,7 @@ public final class LobbyView extends FrameLayout {
         tvDesc.setTextSize(12);
         tvDesc.setTextColor(TEXT_MUTED);
         tvDesc.setPadding(0, dp(6), 0, dp(10));
-        card.addView(tvDesc, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+        card.addView(tvDesc, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         LinearLayout actions = new LinearLayout(ctx);
         actions.setOrientation(LinearLayout.HORIZONTAL);
@@ -192,7 +171,7 @@ public final class LobbyView extends FrameLayout {
             haptics.tick();
             callback.onStartSolo(gameId);
         });
-        LinearLayout.LayoutParams soloLp = new LinearLayout.LayoutParams(0, dp(36), 1.2f);
+        LinearLayout.LayoutParams soloLp = new LinearLayout.LayoutParams(0, dp(46), 1.2f);
         soloLp.rightMargin = dp(8);
         actions.addView(btnSolo, soloLp);
 
@@ -201,7 +180,7 @@ public final class LobbyView extends FrameLayout {
             haptics.tick();
             callback.onCreateOnline(gameId, serverUrl, password);
         });
-        actions.addView(btnOnline, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        actions.addView(btnOnline, new LinearLayout.LayoutParams(0, dp(46), 1f));
 
         card.addView(actions);
         return card;
@@ -232,7 +211,7 @@ public final class LobbyView extends FrameLayout {
         } else {
             host = "服务器地址无效 · 请在联机设置中修正";
         }
-        serverStatusLabel.setText("原生引擎 · 低功耗 60FPS · " + host);
+        serverStatusLabel.setText(host);
     }
 
     private void showServerDialog(Context ctx) {
