@@ -1,27 +1,19 @@
 package games.duoarcade;
 
-import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.net.Uri;
-import android.os.Build;
-import android.os.Environment;
-import android.provider.MediaStore;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.io.OutputStream;
-import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Date;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
@@ -30,6 +22,8 @@ public final class BeadsGameView extends GameView {
     private static final int TOOL_BRUSH = 0;
     private static final int TOOL_PICK = 1;
     private static final int TOOL_ERASE = 2;
+    private static final int[] NEIGHBOR_ROW = {-1, 1, 0, 0};
+    private static final int[] NEIGHBOR_COL = {0, 0, -1, 1};
 
     // Keep these indices and RGB values identical to public/games.js beadColors.
     private static final int[] MASTER_PALETTE = {
@@ -41,10 +35,6 @@ public final class BeadsGameView extends GameView {
         Color.rgb(173, 153, 241), // 5: #ad99f1
         Color.rgb(249, 188, 100)  // 6: #f9bc64
     };
-    private static final String[] COLOR_CODES = {
-        "橡皮", "莓红", "浅粉", "奶油白", "薄荷绿", "丁香紫", "蜂蜜黄"
-    };
-
     // The three rows below mirror public/games.js patterns exactly.
     private static final String[][] DEFAULT_PATTERNS = {
         {
@@ -65,8 +55,6 @@ public final class BeadsGameView extends GameView {
     };
 
     private static final String[] EMOJIS = {"👍", "❤️", "✨", "🔥"};
-    private static final String[] STICKER_ICONS = {"⭐", "💖", "👑", "✨", "🎀", "🏆"};
-    private static final String[] FRAME_NAMES = {"拍立得", "霓虹框", "复古木", "奶油手账", "胶片"};
 
     private static final class BeadEdit {
         final int index;
@@ -86,11 +74,6 @@ public final class BeadsGameView extends GameView {
         float x, y, vy, life;
     }
 
-    private static final class PosterSticker {
-        String text;
-        float normX, normY;
-    }
-
     private final NetworkClient network;
     private final boolean online;
     private final int mySeat;
@@ -106,14 +89,21 @@ public final class BeadsGameView extends GameView {
     private final int[] placedCount = {0, 0};
     private final int[] partnerMark = {-1, -1};
     private int serverRound = -1;
-    private int defaultPatternIndex = 0;
+    private int referenceVersion;
+    private boolean workshop;
+    private int referenceSequence;
+    private int submittedVersion;
+    private int[] submittedTarget;
+    private boolean completionShown;
+    private JSONArray signatures = new JSONArray().put("").put("");
+    private int[] remaining = new int[0];
     private String serverPhase = "";
     private String serverResult = null;
+    private double lastReaction = -1;
     private boolean myReplayVote = false;
-    private boolean partnerReplayVote = false;
     private int selectedColor = 3;
     private int activeTool = TOOL_BRUSH;
-    private boolean showGhost = false;
+    private boolean showGhost = true;
 
     // Per-player Undo stack (ONLY my own edits; never undoes partner's edits!)
     private final Deque<List<BeadEdit>> undoStack = new ArrayDeque<>();
@@ -121,10 +111,22 @@ public final class BeadsGameView extends GameView {
     private int[] pendingCellSeq = new int[144];
     private int[] pendingCellValue = new int[144];
 
-    // Reference comparison image
-    private Bitmap originalPhoto = null;
-    private boolean compareShowPhoto = true;
-    private final Rect srcBmpRect = new Rect();
+    private Bitmap referencePreview;
+    private final RectF previewBounds = new RectF();
+    private final RectF ghostBounds = new RectF();
+    private final Paint previewPaint = new Paint();
+    private final Paint ghostPaint = new Paint();
+    private int heldCell = -1;
+    private int strokeCell = -1;
+    private final Runnable fillHeldColor = () -> {
+        if (heldCell >= 0 && canEdit() && target[heldCell] == selectedColor) {
+            int index = heldCell;
+            List<BeadEdit> stroke = activeStrokeEdits;
+            activeStrokeEdits = null;
+            finishStroke();
+            floodFillBeads(index, selectedColor, stroke);
+        }
+    };
 
     // Zoom & Pan
     private float zoom = 1f;
@@ -133,17 +135,10 @@ public final class BeadsGameView extends GameView {
     private boolean isPanning = false;
     private float lastPanX = 0f, lastPanY = 0f;
 
-    // Co-op reactions & AI partner
+    // Co-op reactions
     private final List<FloatingEmoji> emojis = new ArrayList<>();
-    private float aiPartnerTimer = 0f;
     private int popAnimCell = -1;
     private float popAnimTimer = 0f;
-
-    // Poster Studio
-    private boolean posterMode = false;
-    private int frameStyle = 0;
-    private final List<PosterSticker> stickers = new ArrayList<>();
-    private PosterSticker draggingSticker = null;
 
     // UI Hit Rects
     private final RectF refPanelRect = new RectF();
@@ -151,7 +146,7 @@ public final class BeadsGameView extends GameView {
     private final RectF btnUndo = new RectF();
     private final RectF btnPhoto = new RectF();
     private final RectF btnResetZoom = new RectF();
-    private final RectF btnPoster = new RectF();
+    private final RectF btnWork = new RectF();
     private final RectF[] toolBtns = new RectF[3];
     private final RectF[] emojiBtns = new RectF[4];
     private final List<Integer> activePaletteIndices = new ArrayList<>();
@@ -160,27 +155,19 @@ public final class BeadsGameView extends GameView {
     private boolean scrollingPalette = false;
     private float lastPalTouchY = 0f;
 
-    // Poster UI Rects
-    private final RectF posterCardRect = new RectF();
-    private final RectF btnSavePoster = new RectF();
-    private final RectF btnHdPoster = new RectF();
-    private final RectF btnClosePoster = new RectF();
-    private final RectF btnReplayPoster = new RectF();
-    private final RectF[] frameBtns = new RectF[5];
-    private final RectF[] stickerBtns = new RectF[6];
-
     // Paints
     private final Paint bgPaint = new Paint();
     private final Paint solidPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
     public BeadsGameView(Context context, Haptics haptics, SoundEngine sound, NetworkClient network, HostCallback host) {
         super(context, haptics, sound, host);
         this.network = network;
         this.online = network != null && network.isOnline();
-        this.mySeat = (online && network.getTicket() != null) ? network.getTicket().seat : 0;
+        this.mySeat = online ? network.getTicket().seat : 0;
+        workshop = !online || network.getTicket().beadWorkshop;
+        ghostPaint.setAlpha(94);
 
         bgPaint.setColor(Color.rgb(14, 18, 30));
         strokePaint.setStyle(Paint.Style.STROKE);
@@ -190,51 +177,89 @@ public final class BeadsGameView extends GameView {
 
         for (int i = 0; i < toolBtns.length; i++) toolBtns[i] = new RectF();
         for (int i = 0; i < emojiBtns.length; i++) emojiBtns[i] = new RectF();
-        for (int i = 0; i < frameBtns.length; i++) frameBtns[i] = new RectF();
-        for (int i = 0; i < stickerBtns.length; i++) stickerBtns[i] = new RectF();
 
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
-                if (posterMode) return false;
-                zoom = clamp(zoom * detector.getScaleFactor(), 0.75f, 3.8f);
+                setZoom(zoom * detector.getScaleFactor(), detector.getFocusX(), detector.getFocusY());
                 return true;
             }
         });
-
-        loadDefaultPattern(0);
+        scaleDetector.setQuickScaleEnabled(false);
+        if (workshop) {
+            BeadReference starter = BeadReference.starter(context);
+            resetReference(BeadReference.SIZE, starter.palette, starter.cells);
+        } else resetReference(12, MASTER_PALETTE, standardTarget(0));
     }
 
-    private void loadDefaultPattern(int pattern) {
-        defaultPatternIndex = Math.max(0, Math.min(DEFAULT_PATTERNS.length - 1, pattern));
-        gridSize = 12;
-        palette = MASTER_PALETTE.clone();
-        target = new int[144];
-        cells = new int[144];
-        cellOwner = new int[144];
-        pendingCellSeq = new int[144];
-        pendingCellValue = new int[144];
-        for (int i = 0; i < 144; i++) cellOwner[i] = -1;
-        totalTarget = 0;
-        for (int r = 0; r < 12; r++) {
-            String row = DEFAULT_PATTERNS[defaultPatternIndex][r];
-            for (int c = 0; c < 12; c++) {
-                int v = row.charAt(c) - '0';
-                target[r * 12 + c] = v;
-                if (v > 0) totalTarget++;
-            }
+    private static int[] standardTarget(int pattern) {
+        String[] rows = DEFAULT_PATTERNS[Math.max(0, Math.min(DEFAULT_PATTERNS.length - 1, pattern))];
+        int[] result = new int[144];
+        for (int row = 0; row < 12; row++) {
+            for (int col = 0; col < 12; col++) result[row * 12 + col] = rows[row].charAt(col) - '0';
         }
-        correctCount = 0;
+        return result;
+    }
+
+    private void resetReference(int size, int[] colors, int[] pattern) {
+        finishStroke();
+        gridSize = size;
+        palette = colors;
+        target = pattern;
+        cells = new int[target.length];
+        cellOwner = new int[target.length];
+        Arrays.fill(cellOwner, -1);
+        pendingCellSeq = new int[target.length];
+        pendingCellValue = new int[target.length];
         placedCount[0] = placedCount[1] = 0;
+        partnerMark[0] = partnerMark[1] = -1;
         undoStack.clear();
-        clearPendingCells();
-        posterMode = false;
-        stickers.clear();
-        serverResult = null;
-        serverPhase = online ? serverPhase : "";
-        myReplayVote = false;
-        partnerReplayVote = false;
+        completionShown = false;
+        lastReaction = -1;
+        signatures = new JSONArray().put("").put("");
+        popAnimCell = -1;
+        selectedColor = 0;
+        activeTool = TOOL_BRUSH;
+        showGhost = true;
+        resetZoom();
+        int[] pixels = new int[target.length];
+        totalTarget = 0;
+        for (int i = 0; i < target.length; i++) {
+            pixels[i] = palette[target[i]];
+            if (target[i] != 0) totalTarget++;
+        }
+        if (referencePreview != null) referencePreview.recycle();
+        referencePreview = Bitmap.createBitmap(pixels, gridSize, gridSize, Bitmap.Config.ARGB_8888);
         rebuildActivePalette();
+        recalcCorrect();
+    }
+
+    int referenceVersion() { return referenceVersion; }
+
+    boolean hasBeadsPlaced() { return placedCount[0] + placedCount[1] > 0; }
+
+    String replaceReference(int version, JSONObject json) {
+        if (version != referenceVersion) return "豆板已换图，请打开最新的豆板再试。";
+        try {
+            BeadReference reference = BeadReference.fromJson(json);
+            if (online) {
+                if (!workshop || !canEdit()) return "请等搭档加入并恢复对局后，再更换参考图。";
+                json.put("type", "customPattern");
+                json.put("referenceVersion", referenceVersion);
+                int seq = network.sendEventTracked(json);
+                if (seq < 0) return "参考图尚未同步，请重试。";
+                referenceSequence = seq;
+                submittedVersion = version;
+                submittedTarget = reference.cells;
+            } else {
+                referenceVersion++;
+                resetReference(BeadReference.SIZE, reference.palette, reference.cells);
+                if (host != null) host.onToast("已换成 96 × 96 参考图");
+            }
+            return null;
+        } catch (Exception e) {
+            return "无法转换成参考图，请换一张图片。";
+        }
     }
 
     private void rebuildActivePalette() {
@@ -257,91 +282,6 @@ public final class BeadsGameView extends GameView {
     }
 
     @Override
-    public void onPhotoSelected(Bitmap src) {
-        if (src == null) return;
-        int sz = 16;
-        int minDim = Math.min(src.getWidth(), src.getHeight());
-        int cropX = (src.getWidth() - minDim) / 2;
-        int cropY = (src.getHeight() - minDim) / 2;
-        Bitmap cropped = Bitmap.createBitmap(src, cropX, cropY, minDim, minDim);
-        if (originalPhoto != null && !originalPhoto.isRecycled()) originalPhoto.recycle();
-        originalPhoto = Bitmap.createScaledBitmap(cropped, 256, 256, true);
-        compareShowPhoto = true;
-
-        Bitmap scaled = Bitmap.createScaledBitmap(cropped, sz, sz, true);
-        int[] newTarget = new int[sz * sz];
-        int count = 0;
-        for (int y = 0; y < sz; y++) {
-            for (int x = 0; x < sz; x++) {
-                int px = scaled.getPixel(x, y);
-                if (Color.alpha(px) < 40) {
-                    newTarget[y * sz + x] = 0;
-                    continue;
-                }
-                int bestIdx = nearestMasterColor(Color.red(px), Color.green(px), Color.blue(px));
-                newTarget[y * sz + x] = bestIdx;
-                count++;
-            }
-        }
-        if (cropped != src) cropped.recycle();
-        scaled.recycle();
-
-        gridSize = sz;
-        palette = MASTER_PALETTE.clone();
-        target = newTarget;
-        cells = new int[sz * sz];
-        cellOwner = new int[sz * sz];
-        pendingCellSeq = new int[sz * sz];
-        pendingCellValue = new int[sz * sz];
-        for (int i = 0; i < cellOwner.length; i++) cellOwner[i] = -1;
-        totalTarget = count;
-        correctCount = 0;
-        placedCount[0] = placedCount[1] = 0;
-        undoStack.clear();
-        clearPendingCells();
-        zoom = 1f; panX = 0f; panY = 0f;
-        posterMode = false;
-        rebuildActivePalette();
-        sound.playBeadFill();
-        haptics.goal();
-        if (host != null) host.onToast("已生成 " + sz + "×" + sz + " 拼豆图，左侧可随时对照原图！");
-
-        if (online && network != null) {
-            try {
-                JSONObject ev = new JSONObject();
-                ev.put("type", "customPattern");
-                ev.put("size", sz);
-                JSONArray pal = new JSONArray();
-                for (int col : palette) pal.put(String.format("#%06X", (0xFFFFFF & col)));
-                JSONArray tgt = new JSONArray();
-                for (int v : target) tgt.put(v);
-                ev.put("palette", pal);
-                ev.put("target", tgt);
-                if (network.sendEventTracked(ev) < 0 && host != null) {
-                    host.onToast("操作队列已满，图案尚未同步");
-                }
-            } catch (Throwable ignored) {}
-        }
-    }
-
-    private static int nearestMasterColor(int r, int g, int b) {
-        int best = 1;
-        long bestDist = Long.MAX_VALUE;
-        for (int i = 1; i < MASTER_PALETTE.length; i++) {
-            int c = MASTER_PALETTE[i];
-            long dr = r - Color.red(c);
-            long dg = g - Color.green(c);
-            long db = b - Color.blue(c);
-            long d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-            if (d < bestDist) {
-                bestDist = d;
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    @Override
     protected void onViewportChanged(int width, int height) {
         float topH = 48f * dp;
         float leftPanelW = Math.min(156f * dp, width * 0.22f);
@@ -353,7 +293,7 @@ public final class BeadsGameView extends GameView {
         btnUndo.set(width - 324f * dp, btnY, width - 252f * dp, btnY + btnH);
         btnPhoto.set(width - 246f * dp, btnY, width - 166f * dp, btnY + btnH);
         btnResetZoom.set(width - 160f * dp, btnY, width - 96f * dp, btnY + btnH);
-        btnPoster.set(width - 90f * dp, btnY, width - 10f * dp, btnY + btnH);
+        btnWork.set(width - 90f * dp, btnY, width - 10f * dp, btnY + btnH);
 
         // Left side: Dedicated Reference Picture Comparison Panel on top + 2x2 simple tools below
         float refSize = Math.min(leftPanelW - 16f * dp, height * 0.44f);
@@ -378,162 +318,97 @@ public final class BeadsGameView extends GameView {
         // Main Bead Pegboard in center
         boardViewport.set(refPanelRect.right + 10f * dp, topH + 6f * dp, width - rightW - 8f * dp, height - 10f * dp);
 
-        // Poster Studio layout
-        float ph = height - 66f * dp;
-        float pw = Math.min(ph * 0.78f, width * 0.44f);
-        posterCardRect.set(width * 0.32f - pw * 0.5f, 52f * dp, width * 0.32f + pw * 0.5f, 52f * dp + ph);
-
-        float panelLeft = posterCardRect.right + 22f * dp;
-        float panelW = width - panelLeft - 18f * dp;
-        float fw = (panelW - 16f * dp) / 5f;
-        for (int i = 0; i < 5; i++) {
-            frameBtns[i].set(panelLeft + i * (fw + 4f * dp), 92f * dp, panelLeft + i * (fw + 4f * dp) + fw, 128f * dp);
-        }
-        float sw = (panelW - 20f * dp) / 6f;
-        for (int i = 0; i < 6; i++) {
-            stickerBtns[i].set(panelLeft + i * (sw + 4f * dp), 166f * dp, panelLeft + i * (sw + 4f * dp) + sw, 204f * dp);
-        }
-        float gap = 8f * dp, buttonW = (panelW - 2f * gap) / 3f;
-        float actionsTop = height - 62f * dp, actionsBottom = height - 18f * dp;
-        btnSavePoster.set(panelLeft, actionsTop, panelLeft + buttonW, actionsBottom);
-        btnHdPoster.set(btnSavePoster.right + gap, actionsTop, btnSavePoster.right + gap + buttonW, actionsBottom);
-        btnClosePoster.set(btnHdPoster.right + gap, actionsTop, panelLeft + panelW, actionsBottom);
-        btnReplayPoster.set(panelLeft, height - 112f * dp, panelLeft + panelW, height - 70f * dp);
     }
 
     @Override
     public void onServerSnapshot(JSONObject snapshot) {
         if (!online) return;
+        JSONObject state = snapshot.optJSONObject("state");
+        JSONArray players = snapshot.optJSONArray("players");
+        if (state == null || players == null) return;
         try {
-            JSONObject s = snapshot.optJSONObject("state");
-            if (s == null) return;
-            int snapshotRound = snapshot.optInt("round", -1);
-            boolean roundChanged = snapshotRound >= 0 && snapshotRound != serverRound;
-            if (snapshotRound >= 0) serverRound = snapshotRound;
-            serverPhase = snapshot.optString("phase", serverPhase);
-            serverResult = s.optString("result", null);
-            if (s.isNull("result")) serverResult = null;
-            JSONArray players = snapshot.optJSONArray("players");
-            if (players != null && players.length() >= 2) {
-                myReplayVote = players.optJSONObject(mySeat) != null
-                    && players.optJSONObject(mySeat).optBoolean("vote", false);
-                partnerReplayVote = players.optJSONObject(1 - mySeat) != null
-                    && players.optJSONObject(1 - mySeat).optBoolean("vote", false);
-            }
-
-            int gs = s.optInt("gridSize", 12);
-            JSONArray cPal = s.optJSONArray("customPalette");
-            JSONArray cTgt = s.optJSONArray("customTarget");
-            int[] nextPalette;
-            int[] nextTarget;
-            if (cPal != null && cTgt != null && gs >= 1 && cTgt.length() == gs * gs) {
-                nextPalette = new int[cPal.length()];
-                for (int i = 0; i < cPal.length(); i++) {
-                    nextPalette[i] = i == 0 ? Color.TRANSPARENT : Color.parseColor(cPal.getString(i));
-                }
-                nextTarget = new int[cTgt.length()];
-                for (int i = 0; i < cTgt.length(); i++) nextTarget[i] = cTgt.getInt(i);
-            } else {
-                // The server exposes standard patterns by index; do not keep the
-                // constructor's pattern when a replay advances to the next one.
-                int pattern = s.optInt("pattern", 0);
-                String[] rows = DEFAULT_PATTERNS[Math.max(0, Math.min(DEFAULT_PATTERNS.length - 1, pattern))];
-                gs = 12;
-                nextPalette = MASTER_PALETTE.clone();
-                nextTarget = new int[144];
-                for (int r = 0; r < 12; r++) {
-                    for (int col = 0; col < 12; col++) nextTarget[r * 12 + col] = rows[r].charAt(col) - '0';
+            int round = snapshot.getInt("round");
+            int version = state.optInt("referenceVersion", 0);
+            boolean roundChanged = round != serverRound;
+            workshop = state.optBoolean("workshop", false);
+            if (roundChanged || version != referenceVersion || !workshop) {
+                JSONArray colors = state.optJSONArray("customPalette");
+                JSONArray pattern = state.optJSONArray("customTarget");
+                int size = state.optInt("gridSize", 12);
+                int[] nextPalette = MASTER_PALETTE;
+                int[] nextTarget = standardTarget(state.optInt("pattern", 0));
+                if (colors != null && pattern != null && colors.length() >= 2 && colors.length() <= 24
+                        && size >= 8 && size <= BeadReference.SIZE && pattern.length() == size * size) {
+                    nextPalette = new int[colors.length()];
+                    for (int i = 1; i < colors.length(); i++) nextPalette[i] = Color.parseColor(colors.getString(i));
+                    nextTarget = new int[pattern.length()];
+                    for (int i = 0; i < pattern.length(); i++) {
+                        int color = pattern.getInt(i);
+                        if (color < 0 || color >= nextPalette.length) return;
+                        nextTarget[i] = color;
+                    }
+                } else size = 12;
+                if (roundChanged || version != referenceVersion || size != gridSize
+                        || !Arrays.equals(target, nextTarget) || !Arrays.equals(palette, nextPalette)) {
+                    resetReference(size, nextPalette, nextTarget);
                 }
             }
+            referenceVersion = version;
+            serverRound = round;
+            serverPhase = snapshot.optString("phase", "");
+            serverResult = state.isNull("result") ? null : state.optString("result", null);
 
-            boolean changed = roundChanged || gridSize != gs || !sameArray(target, nextTarget)
-                || !sameArray(palette, nextPalette);
-            gridSize = gs;
-            target = nextTarget;
-            palette = nextPalette;
-            totalTarget = 0;
-            for (int v : target) if (v > 0) totalTarget++;
-            if (cells.length != target.length) {
-                cells = new int[target.length];
-                cellOwner = new int[target.length];
-                pendingCellSeq = new int[target.length];
-                pendingCellValue = new int[target.length];
-                changed = true;
-            }
-            if (changed) {
-                undoStack.clear();
-                clearPendingCells();
-                posterMode = false;
-                stickers.clear();
-                partnerMark[0] = partnerMark[1] = -1;
-                placedCount[0] = placedCount[1] = 0;
-                for (int i = 0; i < cellOwner.length; i++) cellOwner[i] = -1;
-                rebuildActivePalette();
-            }
-            if (roundChanged) {
-                myReplayVote = false;
-                partnerReplayVote = false;
-                clearPendingCells();
-            }
-            JSONArray arr = s.optJSONArray("cells");
-            JSONArray mk = s.optJSONArray("marks");
-            int otherSeat = 1 - mySeat;
-            int otherMark = (mk != null && mk.length() >= 2) ? mk.optInt(otherSeat, -1) : -1;
-            int myAck = 0;
-            if (players != null && mySeat < players.length()) {
-                JSONObject me = players.optJSONObject(mySeat);
-                if (me != null) myAck = me.optInt("ack", 0);
-            }
+            JSONObject me = players.optJSONObject(mySeat);
+            myReplayVote = me != null && me.optBoolean("vote", false);
+            int myAck = me == null ? 0 : me.optInt("ack", 0);
             boolean playing = "playing".equals(serverPhase);
+            if (referenceSequence > 0 && (myAck >= referenceSequence || !playing || roundChanged)) {
+                boolean applied = !roundChanged && version > submittedVersion && Arrays.equals(target, submittedTarget);
+                if (host != null) host.onToast(applied ? "已为双方更换 96 × 96 参考图" : "新参考图未同步，请重试。");
+                referenceSequence = 0;
+                submittedTarget = null;
+            }
             if (!playing) clearPendingCells();
+
+            JSONArray arr = state.optJSONArray("cells");
             if (arr != null && arr.length() == cells.length) {
-                int corr = 0;
                 for (int i = 0; i < arr.length(); i++) {
                     int nv = arr.getInt(i);
+                    if (nv < 0 || nv >= palette.length) continue;
                     int pendingSeq = pendingCellSeq[i];
                     boolean waitingForLocal = playing && pendingSeq > myAck;
+                    if (waitingForLocal) continue;
                     boolean confirmedLocal = pendingSeq > 0 && pendingSeq <= myAck;
-                    if (waitingForLocal) {
-                        if (target[i] > 0 && cells[i] == target[i]) corr++;
-                        continue;
-                    }
                     if (confirmedLocal) pendingCellSeq[i] = 0;
                     if (nv != cells[i]) {
-                        if (nv == 0) {
-                            cellOwner[i] = -1;
-                        } else {
-                            cellOwner[i] = confirmedLocal && nv == pendingCellValue[i] ? mySeat : otherSeat;
-                        }
+                        cellOwner[i] = nv == 0 ? -1 : confirmedLocal && nv == pendingCellValue[i] ? mySeat : 1 - mySeat;
                         cells[i] = nv;
                     }
-                    if (target[i] > 0 && cells[i] == target[i]) corr++;
                 }
-                correctCount = corr;
             }
-            if (mk != null && mk.length() >= 2) {
-                partnerMark[0] = mk.optInt(0, -1);
-                partnerMark[1] = mk.optInt(1, -1);
+            JSONArray marks = state.optJSONArray("marks");
+            if (marks != null) {
+                partnerMark[0] = marks.optInt(0, -1);
+                partnerMark[1] = marks.optInt(1, -1);
             }
-            JSONArray pl = s.optJSONArray("placed");
-            if (pl != null && pl.length() >= 2) {
-                placedCount[0] = pl.optInt(0, 0);
-                placedCount[1] = pl.optInt(1, 0);
+            JSONArray placed = state.optJSONArray("placed");
+            if (placed != null) {
+                placedCount[0] = placed.optInt(0, 0);
+                placedCount[1] = placed.optInt(1, 0);
             }
-            JSONObject react = s.optJSONObject("react");
-            if (react != null) {
-                String em = react.optString("emoji", "");
-                if (!em.isEmpty()) spawnFloatingEmoji(em);
+            JSONArray names = state.optJSONArray("signatures");
+            if (names != null) signatures = names;
+            JSONObject react = state.optJSONObject("react");
+            if (react != null && react.optInt("seat", mySeat) != mySeat) {
+                double stamp = react.optDouble("at", -1);
+                if (stamp != lastReaction) {
+                    lastReaction = stamp;
+                    String emoji = react.optString("emoji", "");
+                    if (!emoji.isEmpty()) spawnFloatingEmoji(emoji);
+                }
             }
-            if ("finished".equals(serverPhase) || serverResult != null) {
-                posterMode = true;
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private static boolean sameArray(int[] a, int[] b) {
-        if (a == null || b == null || a.length != b.length) return false;
-        for (int i = 0; i < a.length; i++) if (a[i] != b[i]) return false;
-        return true;
+            recalcCorrect();
+        } catch (org.json.JSONException ignored) { }
     }
 
     private void clearPendingCells() {
@@ -561,41 +436,51 @@ public final class BeadsGameView extends GameView {
             if (fe.life <= 0f) emojis.remove(i);
         }
 
-        // Solo mode: friendly AI partner helps occasionally (marked as partner owner so my Undo won't undo AI's beads!)
-        if (!online && !posterMode && correctCount < totalTarget && placedCount[0] > 0) {
-            aiPartnerTimer += dt;
-            if (aiPartnerTimer > 3.2f) {
-                aiPartnerTimer = 0f;
-                for (int i = 0; i < target.length; i++) {
-                    if (target[i] > 0 && cells[i] != target[i]) {
-                        cells[i] = target[i];
-                        cellOwner[i] = 1;
-                        partnerMark[1] = i;
-                        placedCount[1]++;
-                        recalcCorrect();
-                        break;
-                    }
-                }
-            }
-        }
+    }
+
+    private boolean isComplete() {
+        return totalTarget > 0 && correctCount == totalTarget && (!online || "team".equals(serverResult));
+    }
+
+    private boolean canEdit() {
+        return !isComplete() && referenceSequence == 0 && (!online || "playing".equals(serverPhase));
     }
 
     private void recalcCorrect() {
-        int c = 0;
+        if (remaining.length != palette.length) remaining = new int[palette.length];
+        Arrays.fill(remaining, 0);
+        correctCount = 0;
         for (int i = 0; i < target.length; i++) {
-            if (target[i] > 0 && cells[i] == target[i]) c++;
+            if (target[i] == 0) continue;
+            if (cells[i] == target[i]) correctCount++;
+            else remaining[target[i]]++;
         }
-        correctCount = c;
-        if (totalTarget > 0 && correctCount == totalTarget && !posterMode) {
+        if (isComplete() && !completionShown) {
+            completionShown = true;
             sound.playGoal();
             haptics.goal();
-            posterMode = true;
-            if (host != null) host.onToast("拼豆完成！已进入海报工坊！");
+            post(() -> { if (isComplete()) openCompletedWork(); });
         }
     }
 
+    private void openCompletedWork() {
+        if (host == null || !isComplete()) return;
+        try {
+            JSONArray colors = new JSONArray(), picture = new JSONArray();
+            for (int color : palette) colors.put(String.format(Locale.US, "#%06x", color & 0xffffff));
+            for (int color : cells) picture.put(color);
+            host.onOpenBeadStudio(new JSONObject().put("size", gridSize).put("palette", colors)
+                .put("cells", picture).put("seat", online ? mySeat : -1)
+                .put("round", online ? serverRound : -1).put("signatures", signatures));
+        } catch (org.json.JSONException ignored) { }
+    }
+
+    private JSONObject beadEvent(String type, int color) throws org.json.JSONException {
+        return new JSONObject().put("type", type).put("color", color).put("referenceVersion", referenceVersion);
+    }
+
     private void placeSingleBead(int idx, int color, List<BeadEdit> batch) {
-        if (idx < 0 || idx >= target.length) return;
+        if (!canEdit() || idx < 0 || idx >= target.length || target[idx] == 0) return;
         if (cells[idx] == color) return;
         int prev = cells[idx];
         int prevOwner = cellOwner[idx];
@@ -612,10 +497,7 @@ public final class BeadsGameView extends GameView {
 
         if (online && network != null) {
             try {
-                JSONObject ev = new JSONObject();
-                ev.put("type", "bead");
-                ev.put("index", idx);
-                ev.put("color", color);
+                JSONObject ev = beadEvent("bead", color).put("index", idx);
                 int seq = network.sendEventTracked(ev);
                 if (seq < 0) {
                     cells[idx] = prev;
@@ -637,7 +519,7 @@ public final class BeadsGameView extends GameView {
         }
     }
 
-    private void floodFillBeads(int startIdx, int fillColor) {
+    private void floodFillBeads(int startIdx, int fillColor, List<BeadEdit> stroke) {
         if (startIdx < 0 || startIdx >= target.length || target[startIdx] == 0) return;
         int matchTarget = target[startIdx];
         boolean[] visited = new boolean[target.length];
@@ -657,9 +539,8 @@ public final class BeadsGameView extends GameView {
                 changed.add(cur);
             }
             int r = cur / gridSize, col = cur % gridSize;
-            int[][] dirs = {{-1,0},{1,0},{0,-1},{0,1}};
-            for (int[] d : dirs) {
-                int nr = r + d[0], nc = col + d[1];
+            for (int d = 0; d < NEIGHBOR_ROW.length; d++) {
+                int nr = r + NEIGHBOR_ROW[d], nc = col + NEIGHBOR_COL[d];
                 if (nr >= 0 && nr < gridSize && nc >= 0 && nc < gridSize) {
                     int ni = nr * gridSize + nc;
                     if (!visited[ni] && target[ni] == matchTarget) {
@@ -675,39 +556,32 @@ public final class BeadsGameView extends GameView {
             haptics.hit(0.5f);
             recalcCorrect();
             if (online && network != null) {
-                try {
-                    JSONObject ev = new JSONObject();
-                    ev.put("type", "beadFill");
-                    ev.put("color", fillColor);
-                    JSONArray arr = new JSONArray();
-                    for (int i : changed) arr.put(i);
-                    ev.put("indices", arr);
-                    int seq = network.sendEventTracked(ev);
-                    if (seq < 0) {
-                        for (BeadEdit edit : batch) {
-                            cells[edit.index] = edit.prevColor;
-                            cellOwner[edit.index] = edit.prevOwner;
-                            placedCount[mySeat]--;
-                        }
-                        recalcCorrect();
-                        return;
-                    }
-                    for (int i : changed) {
-                        pendingCellSeq[i] = seq;
-                        pendingCellValue[i] = fillColor;
-                    }
-                } catch (Throwable ignored) {
+                int seq = sendBeadFill(changed, fillColor);
+                if (seq < 0) {
                     for (BeadEdit edit : batch) {
                         cells[edit.index] = edit.prevColor;
                         cellOwner[edit.index] = edit.prevOwner;
                         placedCount[mySeat]--;
                     }
                     recalcCorrect();
+                    pushUndoBatch(stroke);
                     return;
                 }
+                for (int i : changed) {
+                    pendingCellSeq[i] = seq;
+                    pendingCellValue[i] = fillColor;
+                }
             }
-            pushUndoBatch(batch);
         }
+        stroke.addAll(batch);
+        pushUndoBatch(stroke);
+    }
+
+    private int sendBeadFill(List<Integer> indices, int color) {
+        JSONArray entries = new JSONArray();
+        for (int i : indices) entries.put(i);
+        try { return network.sendEventTracked(beadEvent("beadFill", color).put("indices", entries)); }
+        catch (org.json.JSONException e) { return -1; }
     }
 
     private void pushUndoBatch(List<BeadEdit> batch) {
@@ -720,35 +594,30 @@ public final class BeadsGameView extends GameView {
     private void performMyUndo() {
         while (!undoStack.isEmpty()) {
             List<BeadEdit> batch = undoStack.pop();
+            List<List<BeadEdit>> groups = new ArrayList<>(palette.length);
+            for (int i = 0; i < palette.length; i++) groups.add(new ArrayList<>());
+            for (BeadEdit ed : batch) {
+                if (ed.index >= 0 && ed.index < cells.length && cellOwner[ed.index] == mySeat && cells[ed.index] == ed.newColor) {
+                    groups.get(ed.prevColor).add(ed);
+                }
+            }
             int reverted = 0;
-            for (int i = batch.size() - 1; i >= 0; i--) {
-                BeadEdit ed = batch.get(i);
-                if (ed.index < 0 || ed.index >= cells.length) continue;
-                // Skip if the other player has since modified this cell!
-                if (cellOwner[ed.index] != mySeat || cells[ed.index] != ed.newColor) continue;
-                cells[ed.index] = ed.prevColor;
-                cellOwner[ed.index] = ed.prevOwner;
-                reverted++;
-                if (online && network != null) {
-                    try {
-                        JSONObject ev = new JSONObject();
-                        ev.put("type", "bead");
-                        ev.put("index", ed.index);
-                        ev.put("color", ed.prevColor);
-                        int seq = network.sendEventTracked(ev);
-                        if (seq < 0) {
-                            cells[ed.index] = ed.newColor;
-                            cellOwner[ed.index] = mySeat;
-                            reverted--;
-                            continue;
-                        }
-                        pendingCellSeq[ed.index] = seq;
-                        pendingCellValue[ed.index] = ed.prevColor;
-                    } catch (Throwable ignored) {
-                        cells[ed.index] = ed.newColor;
-                        cellOwner[ed.index] = mySeat;
-                        reverted--;
-                    }
+            for (int color = 0; color < groups.size(); color++) {
+                List<BeadEdit> edits = groups.get(color);
+                if (edits.isEmpty()) continue;
+                int seq = 0;
+                if (online) {
+                    List<Integer> indices = new ArrayList<>(edits.size());
+                    for (BeadEdit ed : edits) indices.add(ed.index);
+                    seq = sendBeadFill(indices, color);
+                    if (seq < 0) continue;
+                }
+                for (BeadEdit ed : edits) {
+                    cells[ed.index] = ed.prevColor;
+                    cellOwner[ed.index] = ed.prevOwner;
+                    pendingCellSeq[ed.index] = seq;
+                    pendingCellValue[ed.index] = ed.prevColor;
+                    reverted++;
                 }
             }
             if (reverted > 0) {
@@ -778,13 +647,31 @@ public final class BeadsGameView extends GameView {
         return r * gridSize + c;
     }
 
+    private void resetZoom() {
+        zoom = 1f;
+        panX = panY = 0f;
+    }
+
+    private void setZoom(float nextZoom, float x, float y) {
+        nextZoom = clamp(nextZoom, 1f, workshop ? 10f : 4f);
+        float factor = nextZoom / zoom;
+        panX = (panX + boardViewport.centerX() - x) * factor - boardViewport.centerX() + x;
+        panY = (panY + boardViewport.centerY() - y) * factor - boardViewport.centerY() + y;
+        zoom = nextZoom;
+        clampPan();
+    }
+
+    private void clampPan() {
+        float side = getBaseCellSize() * gridSize * zoom;
+        float h = Math.max(0f, (side - boardViewport.width()) / 2f);
+        float v = Math.max(0f, (side - boardViewport.height()) / 2f);
+        panX = clamp(panX, -h, h);
+        panY = clamp(panY, -v, v);
+    }
+
     @Override
     protected void renderGame(Canvas c, int width, int height) {
         c.drawRect(0, 0, width, height, bgPaint);
-        if (posterMode) {
-            renderPosterStudio(c, width, height);
-            return;
-        }
         renderPegboardWorkspace(c, width, height);
     }
 
@@ -806,10 +693,16 @@ public final class BeadsGameView extends GameView {
         solidPaint.setColor(Color.rgb(29, 38, 58));
         c.drawRoundRect(left - 6f * dp, top - 6f * dp, left + boardPx + 6f * dp, top + boardPx + 6f * dp, 10f * dp, 10f * dp, solidPaint);
 
-        // Subtle grid guide lines every 4 cells + crisp Center Point crosshair (中心点)
-        strokePaint.setStrokeWidth(1f * dp);
+        if (showGhost) {
+            ghostBounds.set(left, top, left + boardPx, top + boardPx);
+            c.drawBitmap(referencePreview, null, ghostBounds, ghostPaint);
+        }
+
+        // Coarse guide lines stay legible at the overview zoom.
+        strokePaint.setStrokeWidth(dp);
         strokePaint.setColor(Color.argb(42, 160, 190, 235));
-        for (int g = 4; g < gridSize; g += 4) {
+        int group = workshop ? (cellSz >= 8f * dp ? 4 : 8) : 4;
+        for (int g = group; g < gridSize; g += group) {
             c.drawLine(left + g * cellSz, top, left + g * cellSz, top + boardPx, strokePaint);
             c.drawLine(left, top + g * cellSz, left + boardPx, top + g * cellSz, strokePaint);
         }
@@ -822,23 +715,20 @@ public final class BeadsGameView extends GameView {
         solidPaint.setColor(Color.argb(215, 255, 206, 120));
         c.drawCircle(centerBoardX, centerBoardY, Math.max(2.6f * dp, cellSz * 0.13f), solidPaint);
 
-        for (int r = 0; r < gridSize; r++) {
-            for (int col = 0; col < gridSize; col++) {
+        int firstRow = Math.max(0, (int) Math.floor((boardViewport.top - top) / cellSz));
+        int lastRow = Math.min(gridSize, (int) Math.ceil((boardViewport.bottom - top) / cellSz));
+        int firstCol = Math.max(0, (int) Math.floor((boardViewport.left - left) / cellSz));
+        int lastCol = Math.min(gridSize, (int) Math.ceil((boardViewport.right - left) / cellSz));
+        for (int r = firstRow; r < lastRow; r++) {
+            for (int col = firstCol; col < lastCol; col++) {
                 int idx = r * gridSize + col;
+                if (target[idx] == 0) continue;
                 float cx = left + (col + 0.5f) * cellSz;
                 float cy = top + (r + 0.5f) * cellSz;
-
-                solidPaint.setColor(Color.rgb(48, 60, 86));
-                c.drawCircle(cx, cy, cellSz * 0.14f, solidPaint);
-
-                int tgt = target[idx];
                 int placed = cells[idx];
-
-                // Optional subtle ghost overlay only if user explicitly toggles it on; NEVER highlight/circle selected color range!
-                if (tgt > 0 && placed == 0 && showGhost) {
-                    int tc = palette[tgt];
-                    solidPaint.setColor(Color.argb(65, Color.red(tc), Color.green(tc), Color.blue(tc)));
-                    c.drawCircle(cx, cy, cellSz * 0.34f, solidPaint);
+                if (placed == 0 && cellSz >= 4f * dp) {
+                    solidPaint.setColor(Color.argb(128, 12, 15, 25));
+                    c.drawCircle(cx, cy, cellSz * 0.13f, solidPaint);
                 }
 
                 if (placed > 0 && placed < palette.length) {
@@ -853,7 +743,7 @@ public final class BeadsGameView extends GameView {
                 }
 
                 int other = 1 - mySeat;
-                if (partnerMark[other] == idx) {
+                if (online && partnerMark[other] == idx) {
                     strokePaint.setStrokeWidth(2.4f * dp);
                     strokePaint.setColor(Color.rgb(255, 198, 102));
                     c.drawRect(cx - cellSz * 0.48f, cy - cellSz * 0.48f, cx + cellSz * 0.48f, cy + cellSz * 0.48f, strokePaint);
@@ -876,14 +766,19 @@ public final class BeadsGameView extends GameView {
         int pct = totalTarget > 0 ? Math.round(correctCount * 100f / totalTarget) : 0;
         c.drawText("进度 " + correctCount + "/" + totalTarget + " (" + pct + "%)", width * 0.28f, 29f * dp, textPaint);
 
-        boolean canUndo = !undoStack.isEmpty();
-        drawTopPill(c, btnUndo, "↩ 撤回", canUndo ? Color.rgb(66, 84, 122) : Color.rgb(32, 40, 58),
+        boolean editable = canEdit();
+        boolean completed = isComplete();
+        boolean canUndo = editable && !undoStack.isEmpty();
+        drawTopPill(c, btnUndo, "撤回", canUndo ? Color.rgb(66, 84, 122) : Color.rgb(32, 40, 58),
             canUndo ? Color.WHITE : Color.rgb(110, 125, 150));
-        drawTopPill(c, btnPhoto, "📷 传照片", Color.rgb(66, 136, 245), Color.WHITE);
-        drawTopPill(c, btnResetZoom, String.format(Locale.US, "%.1fx 复位", zoom), Color.rgb(40, 52, 78), Color.WHITE);
-        drawTopPill(c, btnPoster, "🎨 海报", Color.rgb(247, 144, 198), Color.rgb(18, 22, 34));
+        if (workshop || completed) {
+            String change = completed ? (myReplayVote ? "等搭档" : "再拼一次")
+                : referenceSequence > 0 ? "同步中" : "换参考图";
+            drawTopPill(c, btnPhoto, change, Color.rgb(58, 60, 96), Color.WHITE);
+        }
+        drawTopPill(c, btnResetZoom, zoom > 1f ? "复位" : "放大", Color.rgb(40, 52, 78), Color.WHITE);
+        if (completed) drawTopPill(c, btnWork, "保存作品", Color.rgb(247, 144, 198), Color.rgb(18, 22, 34));
 
-        // Clean 3-button hand-craft tools (放豆 / 取色 / 橡皮 — no area auto-fill!)
         String[] toolLabels = {"放豆", "取色", "橡皮"};
         for (int i = 0; i < 3; i++) {
             boolean sel = activeTool == i;
@@ -894,8 +789,12 @@ public final class BeadsGameView extends GameView {
             c.drawText(toolLabels[i], toolBtns[i].centerX(), toolBtns[i].centerY() + 4f * dp, textPaint);
         }
 
-        // Bottom-left Quick Co-op Emoji Reactions
-        for (int i = 0; i < 4; i++) {
+        textPaint.setTextSize(10.5f * dp);
+        textPaint.setColor(Color.rgb(176, 187, 214));
+        if (workshop) c.drawText("长按可连填同色", refPanelRect.centerX(), toolBtns[0].bottom + 16f * dp, textPaint);
+
+        // Quick reactions are available in shared rooms.
+        for (int i = 0; online && i < 4; i++) {
             solidPaint.setColor(Color.argb(170, 26, 35, 56));
             c.drawRoundRect(emojiBtns[i], 10f * dp, 10f * dp, solidPaint);
             textPaint.setTextSize(14f * dp);
@@ -914,40 +813,15 @@ public final class BeadsGameView extends GameView {
         strokePaint.setColor(Color.rgb(62, 82, 118));
         c.drawRoundRect(refPanelRect, 12f * dp, 12f * dp, strokePaint);
 
-        float pad = 6f * dp;
-        float inner = refPanelRect.width() - pad * 2f;
-        float il = refPanelRect.left + pad;
-        float it = refPanelRect.top + pad;
-
-        if (compareShowPhoto && originalPhoto != null && !originalPhoto.isRecycled()) {
-            srcBmpRect.set(0, 0, originalPhoto.getWidth(), originalPhoto.getHeight());
-            c.drawBitmap(originalPhoto, srcBmpRect, new RectF(il, it, il + inner, it + inner), bmpPaint);
-        } else {
-            float cell = inner / gridSize;
-            for (int r = 0; r < gridSize; r++) {
-                for (int col = 0; col < gridSize; col++) {
-                    int v = target[r * gridSize + col];
-                    if (v <= 0 || v >= palette.length) continue;
-                    solidPaint.setColor(palette[v]);
-                    c.drawRect(il + col * cell, it + r * cell, il + (col + 1) * cell, it + (r + 1) * cell, solidPaint);
-                }
-            }
-        }
-
-        // Matching Center Point crosshair on the reference image so player can align easily!
-        float refCx = il + inner * 0.5f;
-        float refCy = it + inner * 0.5f;
-        strokePaint.setStrokeWidth(1.4f * dp);
-        strokePaint.setColor(Color.argb(180, 255, 196, 112));
-        c.drawLine(refCx - 7f * dp, refCy, refCx + 7f * dp, refCy, strokePaint);
-        c.drawLine(refCx, refCy - 7f * dp, refCx, refCy + 7f * dp, strokePaint);
-        solidPaint.setColor(Color.argb(225, 255, 206, 120));
-        c.drawCircle(refCx, refCy, 2.6f * dp, solidPaint);
-
+        previewBounds.set(refPanelRect);
+        previewBounds.inset(5f * dp, 5f * dp);
+        solidPaint.setColor(Color.rgb(255, 246, 233));
+        c.drawRoundRect(previewBounds, 7f * dp, 7f * dp, solidPaint);
+        c.drawBitmap(referencePreview, null, previewBounds, previewPaint);
         textPaint.setTextSize(10f * dp);
         textPaint.setColor(Color.rgb(175, 200, 232));
-        String tag = (originalPhoto != null) ? (compareShowPhoto ? "原图对比（点切像素）" : "像素对比（点切原图）") : "目标对照图（点开关底图）";
-        c.drawText(tag, refPanelRect.centerX(), refPanelRect.bottom + 13f * dp, textPaint);
+        c.drawText(gridSize + " × " + gridSize + " 参考图 · 显隐底图",
+            refPanelRect.centerX(), refPanelRect.bottom + 13f * dp, textPaint);
     }
 
     private void drawColorCardDock(Canvas c, int width, int height) {
@@ -977,179 +851,12 @@ public final class BeadsGameView extends GameView {
             solidPaint.setColor(Color.rgb(24, 32, 50));
             c.drawCircle(r.left + 16f * dp, r.centerY(), 3f * dp, solidPaint);
 
-            int rem = countRemaining(cIdx);
+            int rem = remaining[cIdx];
             textPaint.setTextSize(10.5f * dp);
             textPaint.setColor(rem == 0 ? Color.rgb(110, 230, 150) : Color.WHITE);
-            String code = cIdx < COLOR_CODES.length ? COLOR_CODES[cIdx] : ("C" + cIdx);
-            c.drawText(code + (rem == 0 ? " ✓" : (" ·" + rem)), r.left + 46f * dp, r.centerY() + 4f * dp, textPaint);
+            c.drawText(rem == 0 ? "✓" : Integer.toString(rem), r.left + 46f * dp, r.centerY() + 4f * dp, textPaint);
         }
         c.restore();
-    }
-
-    private int countRemaining(int colorIdx) {
-        int rem = 0;
-        for (int i = 0; i < target.length; i++) {
-            if (target[i] == colorIdx && cells[i] != colorIdx) rem++;
-        }
-        return rem;
-    }
-
-    private void renderPosterStudio(Canvas c, int width, int height) {
-        drawBackButton(c, 12f * dp, 9f * dp);
-        textPaint.setTextSize(16f * dp);
-        textPaint.setColor(Color.rgb(255, 212, 232));
-        c.drawText("拼豆海报工坊 · 选相框 · 贴贴纸 · 保存快照", width * 0.52f, 30f * dp, textPaint);
-
-        drawPosterToCanvas(c, posterCardRect);
-
-        float panelLeft = posterCardRect.right + 22f * dp;
-        textPaint.setTextAlign(Paint.Align.LEFT);
-        textPaint.setTextSize(13f * dp);
-        textPaint.setColor(Color.rgb(185, 208, 238));
-        c.drawText("1. 选择海报相框", panelLeft, 82f * dp, textPaint);
-        c.drawText("2. 点击添加贴纸（可在海报上拖动位置）", panelLeft, 156f * dp, textPaint);
-        textPaint.setTextAlign(Paint.Align.CENTER);
-
-        textPaint.setTextSize(11.5f * dp);
-        textPaint.setColor(Color.rgb(207, 247, 148));
-        if (online) {
-            String voteText = (myReplayVote ? "你已投票" : "你未投票") + " · "
-                + (partnerReplayVote ? "搭档已投票" : "等待搭档投票");
-            c.drawText(("finished".equals(serverPhase) || serverResult != null ? "已完成" : "完成待同步")
-                + " · " + voteText, panelLeft, 52f * dp, textPaint);
-        } else {
-            c.drawText("已完成 · 单人模式可进入下一张图样", panelLeft, 52f * dp, textPaint);
-        }
-
-        for (int i = 0; i < 5; i++) {
-            boolean sel = frameStyle == i;
-            solidPaint.setColor(sel ? Color.rgb(247, 144, 198) : Color.rgb(30, 40, 64));
-            c.drawRoundRect(frameBtns[i], 9f * dp, 9f * dp, solidPaint);
-            textPaint.setTextSize(11f * dp);
-            textPaint.setColor(sel ? Color.rgb(18, 22, 34) : Color.WHITE);
-            c.drawText(FRAME_NAMES[i], frameBtns[i].centerX(), frameBtns[i].centerY() + 4f * dp, textPaint);
-        }
-
-        for (int i = 0; i < 6; i++) {
-            solidPaint.setColor(Color.rgb(30, 40, 64));
-            c.drawRoundRect(stickerBtns[i], 10f * dp, 10f * dp, solidPaint);
-            textPaint.setTextSize(18f * dp);
-            textPaint.setColor(Color.WHITE);
-            c.drawText(STICKER_ICONS[i], stickerBtns[i].centerX(), stickerBtns[i].centerY() + 6f * dp, textPaint);
-        }
-
-        drawTopPill(c, btnSavePoster, "保存贴纸海报", Color.rgb(44, 58, 86), Color.WHITE);
-        drawTopPill(c, btnHdPoster, "高清装裱", Color.rgb(207, 247, 148), Color.rgb(14, 20, 30));
-        drawTopPill(c, btnClosePoster, "返回拼豆", Color.rgb(44, 58, 86), Color.WHITE);
-        boolean canVote = online && !myReplayVote;
-        String replayLabel = online ? (myReplayVote ? "已投票 · 等待搭档" : "↻ 下一张图样（投票）") : "↻ 下一张图样";
-        drawTopPill(c, btnReplayPoster, replayLabel,
-            canVote || !online ? Color.rgb(207, 247, 148) : Color.rgb(54, 68, 92),
-            canVote || !online ? Color.rgb(14, 20, 30) : Color.rgb(170, 185, 210));
-    }
-
-    private void openHdPoster() {
-        if (host == null) return;
-        int size = gridSize;
-        int[] placed = cells.clone(), pattern = target.clone(), colors = palette.clone();
-        if (placed.length != size * size || pattern.length != placed.length) {
-            host.onToast("豆板正在同步，请稍后再试。");
-            return;
-        }
-        JSONArray colorList = new JSONArray(), beads = new JSONArray();
-        for (int color : colors) colorList.put(String.format(Locale.US, "#%06x", color & 0xffffff));
-        for (int i = 0; i < placed.length; i++) {
-            int color = placed[i] > 0 ? placed[i] : pattern[i];
-            beads.put(color > 0 && color < colors.length ? color : 0);
-        }
-        try {
-            JSONObject artwork = new JSONObject().put("size", size).put("palette", colorList).put("cells", beads)
-                .put("label", correctCount == totalTarget ? "已完成的豆板" : "当前拼豆图样");
-            host.onOpenBeadStudio(artwork);
-        } catch (org.json.JSONException e) { host.onToast("无法读取当前豆板。"); }
-    }
-
-    private void drawPosterToCanvas(Canvas c, RectF rect) {
-        int bgCol, borderCol, titleCol;
-        if (frameStyle == 0) { bgCol = Color.rgb(248, 246, 240); borderCol = Color.rgb(220, 216, 208); titleCol = Color.rgb(40, 46, 62); }
-        else if (frameStyle == 1) { bgCol = Color.rgb(14, 18, 36); borderCol = Color.rgb(92, 224, 255); titleCol = Color.rgb(207, 247, 148); }
-        else if (frameStyle == 2) { bgCol = Color.rgb(98, 62, 38); borderCol = Color.rgb(218, 174, 112); titleCol = Color.rgb(252, 236, 204); }
-        else if (frameStyle == 3) { bgCol = Color.rgb(255, 236, 244); borderCol = Color.rgb(245, 162, 198); titleCol = Color.rgb(122, 62, 92); }
-        else { bgCol = Color.rgb(22, 22, 26); borderCol = Color.rgb(235, 198, 108); titleCol = Color.rgb(240, 232, 210); }
-
-        float pad = rect.width() * 0.08f;
-        solidPaint.setColor(bgCol);
-        c.drawRoundRect(rect, pad * 0.6f, pad * 0.6f, solidPaint);
-        strokePaint.setStrokeWidth(Math.max(3f, rect.width() * 0.015f));
-        strokePaint.setColor(borderCol);
-        c.drawRoundRect(rect, pad * 0.6f, pad * 0.6f, strokePaint);
-
-        float artSide = rect.width() - pad * 2f;
-        float artLeft = rect.left + pad;
-        float artTop = rect.top + pad;
-        solidPaint.setColor(Color.rgb(24, 30, 44));
-        c.drawRoundRect(artLeft, artTop, artLeft + artSide, artTop + artSide, pad * 0.35f, pad * 0.35f, solidPaint);
-
-        float cell = artSide / gridSize;
-        for (int r = 0; r < gridSize; r++) {
-            for (int col = 0; col < gridSize; col++) {
-                int idx = r * gridSize + col;
-                int v = cells[idx] > 0 ? cells[idx] : target[idx];
-                if (v <= 0 || v >= palette.length) continue;
-                float bx = artLeft + col * cell;
-                float by = artTop + r * cell;
-                solidPaint.setColor(palette[v]);
-                c.drawRoundRect(bx + cell * 0.04f, by + cell * 0.04f, bx + cell * 0.96f, by + cell * 0.96f, cell * 0.28f, cell * 0.28f, solidPaint);
-                solidPaint.setColor(Color.argb(65, 255, 255, 255));
-                c.drawCircle(bx + cell * 0.34f, by + cell * 0.34f, cell * 0.14f, solidPaint);
-            }
-        }
-
-        float footY = artTop + artSide + (rect.bottom - (artTop + artSide)) * 0.44f;
-        textPaint.setColor(titleCol);
-        textPaint.setTextSize(rect.width() * 0.068f);
-        c.drawText("DUO BEAD STUDIO", rect.centerX(), footY, textPaint);
-
-        textPaint.setTextSize(rect.width() * 0.042f);
-        String dateStr = new SimpleDateFormat("yyyy.MM.dd", Locale.US).format(new Date());
-        c.drawText("P1 拼 " + placedCount[0] + " 颗 · 搭档拼 " + placedCount[1] + " 颗 · " + dateStr,
-            rect.centerX(), footY + rect.width() * 0.075f, textPaint);
-
-        textPaint.setTextSize(rect.width() * 0.14f);
-        textPaint.setColor(Color.WHITE);
-        for (PosterSticker st : stickers) {
-            c.drawText(st.text, rect.left + st.normX * rect.width(), rect.top + st.normY * rect.height(), textPaint);
-        }
-    }
-
-    private void savePosterToGallery() {
-        try {
-            Bitmap bmp = Bitmap.createBitmap(1080, 1350, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(bmp);
-            drawPosterToCanvas(canvas, new RectF(0, 0, 1080, 1350));
-
-            String filename = "DuoBeads_" + System.currentTimeMillis() + ".png";
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.Images.Media.DISPLAY_NAME, filename);
-            values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DuoArcade");
-            }
-            Uri uri = getContext().getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-            if (uri != null) {
-                try (OutputStream os = getContext().getContentResolver().openOutputStream(uri)) {
-                    if (os != null) bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
-                }
-                sound.playGoal();
-                haptics.goal();
-                if (host != null) host.onToast("海报已保存到相册 Pictures/DuoArcade！");
-            } else if (host != null) {
-                host.onToast("保存相册失败，请检查权限");
-            }
-            bmp.recycle();
-        } catch (Throwable t) {
-            if (host != null) host.onToast("保存失败: " + t.getMessage());
-        }
     }
 
     private void drawTopPill(Canvas c, RectF r, String label, int bg, int fg) {
@@ -1160,90 +867,86 @@ public final class BeadsGameView extends GameView {
         c.drawText(label, r.centerX(), r.centerY() + 4f * dp, textPaint);
     }
 
+    private void finishStroke() {
+        removeCallbacks(fillHeldColor);
+        heldCell = -1;
+        strokeCell = -1;
+        if (activeStrokeEdits != null) {
+            pushUndoBatch(activeStrokeEdits);
+            activeStrokeEdits = null;
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         scaleDetector.onTouchEvent(e);
         float x = e.getX(), y = e.getY();
         int action = e.getActionMasked();
 
-        if (posterMode) return handlePosterTouch(x, y, action);
-
         if (e.getPointerCount() >= 2) {
-            if (activeStrokeEdits != null) {
-                pushUndoBatch(activeStrokeEdits);
-                activeStrokeEdits = null;
-            }
-            if (action == MotionEvent.ACTION_POINTER_DOWN) {
-                isPanning = true;
-                lastPanX = (e.getX(0) + e.getX(1)) * 0.5f;
-                lastPanY = (e.getY(0) + e.getY(1)) * 0.5f;
-            } else if (action == MotionEvent.ACTION_MOVE && isPanning) {
+            finishStroke();
+            if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_MOVE) {
                 float cx = (e.getX(0) + e.getX(1)) * 0.5f;
                 float cy = (e.getY(0) + e.getY(1)) * 0.5f;
-                panX += (cx - lastPanX);
-                panY += (cy - lastPanY);
-                lastPanX = cx; lastPanY = cy;
+                if (isPanning && action == MotionEvent.ACTION_MOVE) {
+                    panX += cx - lastPanX;
+                    panY += cy - lastPanY;
+                    clampPan();
+                }
+                isPanning = true;
+                lastPanX = cx;
+                lastPanY = cy;
             }
             return true;
         }
 
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (activeStrokeEdits != null) {
-                pushUndoBatch(activeStrokeEdits);
-                activeStrokeEdits = null;
-            }
+            finishStroke();
             isPanning = false;
             scrollingPalette = false;
             return true;
         }
-
         if (action == MotionEvent.ACTION_DOWN) {
+            isPanning = false;
             if (hitBackButton(x, y)) return true;
             if (btnUndo.contains(x, y)) {
-                performMyUndo();
+                if (canEdit()) performMyUndo();
                 return true;
             }
-            if (btnPhoto.contains(x, y)) {
-                haptics.tick();
-                if (host != null) host.onRequestPhotoPick();
+            if (btnPhoto.contains(x, y) && (workshop || isComplete())) {
+                if (isComplete()) replayWork();
+                else if (canEdit() && host != null) host.onChooseBeadReference();
                 return true;
             }
             if (btnResetZoom.contains(x, y)) {
+                if (zoom > 1f) resetZoom();
+                else setZoom(workshop ? 4f : 2f, boardViewport.centerX(), boardViewport.centerY());
                 haptics.tick();
-                zoom = 1f; panX = 0f; panY = 0f;
                 return true;
             }
-            if (btnPoster.contains(x, y)) {
-                haptics.tick();
-                posterMode = true;
+            if (btnWork.contains(x, y) && isComplete()) {
+                openCompletedWork();
                 return true;
             }
             if (refPanelRect.contains(x, y)) {
+                showGhost = !showGhost;
                 haptics.tick();
-                if (originalPhoto != null) compareShowPhoto = !compareShowPhoto;
-                else showGhost = !showGhost;
                 return true;
             }
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < toolBtns.length; i++) {
                 if (toolBtns[i].contains(x, y)) {
                     haptics.tick();
                     activeTool = i;
                     return true;
                 }
             }
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; online && i < emojiBtns.length; i++) {
                 if (emojiBtns[i].contains(x, y)) {
                     haptics.tick();
                     sound.playBeadPop();
                     spawnFloatingEmoji(EMOJIS[i]);
-                    if (online && network != null) {
-                        try {
-                            JSONObject ev = new JSONObject();
-                            ev.put("type", "beadReact");
-                            ev.put("emoji", EMOJIS[i]);
-                            network.sendEvent(ev);
-                        } catch (Throwable ignored) {}
-                    }
+                    try { network.sendEvent(new JSONObject().put("type", "beadReact").put("emoji", EMOJIS[i])); }
+                    catch (org.json.JSONException ignored) { }
                     return true;
                 }
             }
@@ -1253,108 +956,85 @@ public final class BeadsGameView extends GameView {
                 for (int i = 0; i < swatchRects.size(); i++) {
                     if (swatchRects.get(i).contains(x, y)) {
                         selectedColor = activePaletteIndices.get(i);
-                        if (activeTool == TOOL_ERASE || activeTool == TOOL_PICK) activeTool = TOOL_BRUSH;
+                        activeTool = TOOL_BRUSH;
                         haptics.tick();
                         return true;
                     }
                 }
                 return true;
             }
-            if (boardViewport.contains(x, y) && (activeTool == TOOL_BRUSH || activeTool == TOOL_ERASE)) {
-                activeStrokeEdits = new ArrayList<>();
+            if (canEdit() && boardViewport.contains(x, y)) {
+                startStroke(screenToCell(x, y));
+                return true;
             }
         }
 
-        if (scrollingPalette && action == MotionEvent.ACTION_MOVE) {
+        if (action == MotionEvent.ACTION_MOVE && scrollingPalette) {
             float dy = y - lastPalTouchY;
             lastPalTouchY = y;
             float maxScroll = Math.max(0f, activePaletteIndices.size() * 44f * dp - (getHeight() - 70f * dp));
             paletteScrollY = clamp(paletteScrollY - dy, 0f, maxScroll);
-            return true;
-        }
-
-        if (!isPanning && !scaleDetector.isInProgress() && boardViewport.contains(x, y)) {
-            int cellIdx = screenToCell(x, y);
-            if (cellIdx >= 0) {
-                if (activeTool == TOOL_PICK && action == MotionEvent.ACTION_DOWN) {
-                    int picked = target[cellIdx] > 0 ? target[cellIdx] : cells[cellIdx];
-                    if (picked > 0) {
-                        selectedColor = picked;
-                        activeTool = TOOL_BRUSH;
-                        sound.playBeadPop();
-                        haptics.tick();
-                        if (host != null) host.onToast("已取色 " + (picked < COLOR_CODES.length ? COLOR_CODES[picked] : ""));
-                    }
-                } else if (activeTool == TOOL_ERASE) {
-                    placeSingleBead(cellIdx, 0, activeStrokeEdits);
-                } else if (activeTool == TOOL_BRUSH) {
-                    placeSingleBead(cellIdx, selectedColor, activeStrokeEdits);
-                }
+        } else if (action == MotionEvent.ACTION_MOVE && activeStrokeEdits != null && !isPanning) {
+            int index = boardViewport.contains(x, y) ? screenToCell(x, y) : -1;
+            if (index != heldCell) removeCallbacks(fillHeldColor);
+            if (index >= 0) {
+                int color = activeTool == TOOL_ERASE ? 0 : selectedColor;
+                if (strokeCell < 0) placeSingleBead(index, color, activeStrokeEdits);
+                else dragBeads(strokeCell, index, color);
             }
+            strokeCell = index;
         }
         return true;
     }
 
-    private boolean handlePosterTouch(float x, float y, int action) {
-        if (action == MotionEvent.ACTION_DOWN) {
-            if (hitBackButton(x, y)) return true;
-            if (btnReplayPoster.contains(x, y)) {
+    private void startStroke(int index) {
+        if (index < 0) return;
+        if (activeTool == TOOL_PICK) {
+            if (target[index] > 0) {
+                selectedColor = target[index];
+                activeTool = TOOL_BRUSH;
                 haptics.tick();
-                if (!online) {
-                    loadDefaultPattern((defaultPatternIndex + 1) % DEFAULT_PATTERNS.length);
-                } else if (myReplayVote) {
-                    if (host != null) host.onToast("已投票，等待搭档确认下一张图样");
-                } else if (network != null && network.isOnline()) {
-                    myReplayVote = true;
-                    network.sendReplay();
-                    if (host != null) host.onToast("已投票，等待搭档确认下一张图样");
-                } else if (host != null) {
-                    host.onToast("当前连接不可用，请恢复连接后再投票");
-                }
-                return true;
             }
-            if (btnClosePoster.contains(x, y)) { haptics.tick(); posterMode = false; return true; }
-            if (btnSavePoster.contains(x, y)) { haptics.tick(); savePosterToGallery(); return true; }
-            if (btnHdPoster.contains(x, y)) { haptics.tick(); openHdPoster(); return true; }
-            for (int i = 0; i < 5; i++) {
-                if (frameBtns[i].contains(x, y)) { frameStyle = i; haptics.tick(); return true; }
-            }
-            for (int i = 0; i < 6; i++) {
-                if (stickerBtns[i].contains(x, y)) {
-                    PosterSticker st = new PosterSticker();
-                    st.text = STICKER_ICONS[i];
-                    st.normX = 0.25f + (float) Math.random() * 0.5f;
-                    st.normY = 0.22f + (float) Math.random() * 0.45f;
-                    stickers.add(st);
-                    sound.playBeadPop();
-                    haptics.tick();
-                    return true;
-                }
-            }
-            for (int i = stickers.size() - 1; i >= 0; i--) {
-                PosterSticker st = stickers.get(i);
-                float sx = posterCardRect.left + st.normX * posterCardRect.width();
-                float sy = posterCardRect.top + st.normY * posterCardRect.height();
-                if (Math.hypot(x - sx, y - sy) < 28f * dp) {
-                    draggingSticker = st;
-                    haptics.tick();
-                    return true;
-                }
-            }
-        } else if (action == MotionEvent.ACTION_MOVE && draggingSticker != null) {
-            draggingSticker.normX = clamp((x - posterCardRect.left) / posterCardRect.width(), 0.08f, 0.92f);
-            draggingSticker.normY = clamp((y - posterCardRect.top) / posterCardRect.height(), 0.08f, 0.92f);
-            return true;
-        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            draggingSticker = null;
+            return;
         }
-        return true;
+        activeStrokeEdits = new ArrayList<>();
+        strokeCell = index;
+        placeSingleBead(index, activeTool == TOOL_ERASE ? 0 : selectedColor, activeStrokeEdits);
+        if (workshop && activeTool == TOOL_BRUSH && target[index] == selectedColor) {
+            heldCell = index;
+            postDelayed(fillHeldColor, 460L);
+        }
+    }
+
+    private void dragBeads(int from, int to, int color) {
+        int x = from % gridSize, y = from / gridSize, endX = to % gridSize, endY = to / gridSize;
+        int dx = Math.abs(endX - x), dy = -Math.abs(endY - y);
+        int stepX = x < endX ? 1 : -1, stepY = y < endY ? 1 : -1;
+        int error = dx + dy;
+        while (x != endX || y != endY) {
+            int step = 2 * error;
+            if (step >= dy) { error += dy; x += stepX; }
+            if (step <= dx) { error += dx; y += stepY; }
+            placeSingleBead(y * gridSize + x, color, activeStrokeEdits);
+        }
+    }
+
+    private void replayWork() {
+        if (!online) {
+            referenceVersion++;
+            resetReference(gridSize, palette, target);
+        } else if (!myReplayVote) {
+            network.sendReplay();
+        }
+        haptics.tick();
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
-        if (originalPhoto != null && !originalPhoto.isRecycled()) originalPhoto.recycle();
+        finishStroke();
+        host = null;
+        if (referencePreview != null) referencePreview.recycle();
     }
 
     private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }

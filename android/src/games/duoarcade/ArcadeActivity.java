@@ -7,10 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -19,10 +16,11 @@ import android.view.WindowInsetsController;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import org.json.JSONObject;
-import java.io.InputStream;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 public final class ArcadeActivity extends Activity implements GameView.HostCallback {
-    private static final int REQ_PICK_PHOTO = 1001;
     private static final String PREF_SERVER = "server";
     private static final String PREF_PASS = "password";
     private static final String DEFAULT_SERVER = "https://game.bloomyeon.site";
@@ -126,11 +124,6 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
 
         root.removeAllViews();
         lobbyView = new LobbyView(this, haptics, savedUrl, savedPass, new LobbyView.Callback() {
-            @Override
-            public void onOpenBeadWorkshop() {
-                onOpenBeadStudio(null);
-            }
-
             @Override
             public void onStartSolo(String gameId) {
                 launchGame(gameId, false);
@@ -237,6 +230,8 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
                     if (g != null) {
                         g.setRoomStatus(snapshot.optString("code", ""), snapshot.optString("phase", ""));
                         g.onServerSnapshot(snapshot);
+                        JSONObject state = snapshot.optJSONObject("state");
+                        if (beadStudio != null && state != null) beadStudio.updateSignatures(state.optJSONArray("signatures"));
                     }
                 }
 
@@ -267,10 +262,33 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     }
 
     @Override
+    public void onChooseBeadReference() {
+        if (!(activeGame instanceof BeadsGameView) || beadStudio != null) return;
+        BeadsGameView game = (BeadsGameView) activeGame;
+        int version = game.referenceVersion();
+        Runnable choose = () -> {
+            if (activeGame == game) openBeadStudio(null, reference -> game.replaceReference(version, reference), null);
+        };
+        if (game.hasBeadsPlaced()) {
+            new AlertDialog.Builder(this).setTitle("更换参考图？")
+                .setMessage("应用新图后，本局已放的豆子会清空。")
+                .setNegativeButton("继续拼", null)
+                .setPositiveButton("换参考图", (dialog, which) -> choose.run()).show();
+        } else choose.run();
+    }
+
+    @Override
     public void onOpenBeadStudio(JSONObject artwork) {
+        int round = artwork.optInt("round", -1);
+        openBeadStudio(artwork, null, round >= 1
+            ? (value, callback) -> network.signBeadWork(round, value, callback) : null);
+    }
+
+    private void openBeadStudio(JSONObject artwork, Function<JSONObject, String> reference,
+                                BiConsumer<String, Consumer<String>> sign) {
         if (beadStudio != null) return;
         beadStudio = new BeadStudioView(this, prefs.getString(PREF_SERVER, DEFAULT_SERVER),
-            prefs.getString(PREF_PASS, ""), artwork, this::closeBeadStudio);
+            prefs.getString(PREF_PASS, ""), artwork, this::closeBeadStudio, reference, sign);
         if (activeGame != null) {
             activeGame.stopLoop();
             activeGame.setVisibility(View.INVISIBLE);
@@ -300,28 +318,9 @@ public final class ArcadeActivity extends Activity implements GameView.HostCallb
     }
 
     @Override
-    public void onRequestPhotoPick() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("image/*");
-        startActivityForResult(intent, REQ_PICK_PHOTO);
-    }
-
-    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (beadStudio != null && beadStudio.onPickerResult(requestCode, resultCode, data)) return;
-        if (requestCode == REQ_PICK_PHOTO && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            Uri uri = data.getData();
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                Bitmap bmp = BitmapFactory.decodeStream(is);
-                if (bmp != null && activeGame != null) {
-                    activeGame.onPhotoSelected(bmp);
-                }
-            } catch (Throwable t) {
-                onToast("读取照片失败: " + t.getMessage());
-            }
-        }
+        if (beadStudio != null) beadStudio.onPickerResult(requestCode, resultCode, data);
     }
 
     @Override

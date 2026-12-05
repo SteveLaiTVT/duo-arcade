@@ -20,7 +20,6 @@ import android.widget.TextView;
 
 public final class LobbyView extends FrameLayout {
     public interface Callback {
-        void onOpenBeadWorkshop();
         void onStartSolo(String gameId);
         void onCreateOnline(String gameId, String serverUrl, String password);
         void onJoinOnline(String serverUrl, String password, String roomCode);
@@ -116,7 +115,7 @@ public final class LobbyView extends FrameLayout {
 
         LinearLayout row1 = new LinearLayout(ctx);
         row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.addView(makeGameCard(ctx, "beads", "拼豆工坊", "照片转像素 · 裁切和画框 · 高清海报与 CP 头像",
+        row1.addView(makeGameCard(ctx, "beads", "拼豆工坊", "照着 96 × 96 像素参考图，拼出自己的作品。",
             Color.rgb(247, 144, 198), "合作创作"), cardLp(true));
         row1.addView(makeGameCard(ctx, "hockey", "霓虹气垫球", "1:1 触控球槌 · 震动打击感 · 粒子光尾对决",
             Color.rgb(92, 204, 255), "双人对战"), cardLp(false));
@@ -188,24 +187,13 @@ public final class LobbyView extends FrameLayout {
         actions.setOrientation(LinearLayout.HORIZONTAL);
 
         boolean beads = "beads".equals(gameId);
-        if (beads) {
-            Button create = makePillButton(ctx, "照片创作", accent, Color.rgb(12, 18, 28));
-            create.setOnClickListener(v -> {
-                haptics.tick();
-                callback.onOpenBeadWorkshop();
-            });
-            LinearLayout.LayoutParams createLp = new LinearLayout.LayoutParams(0, dp(36), 1.25f);
-            createLp.rightMargin = dp(6);
-            actions.addView(create, createLp);
-        }
-        Button btnSolo = makePillButton(ctx, beads ? "单人练习" : "立即开玩", beads ? Color.rgb(34, 46, 70) : accent,
-            beads ? TEXT_PRIMARY : Color.rgb(12, 18, 28));
+        Button btnSolo = makePillButton(ctx, beads ? "单人开始" : "立即开玩", accent, Color.rgb(12, 18, 28));
         btnSolo.setOnClickListener(v -> {
             haptics.tick();
             callback.onStartSolo(gameId);
         });
         LinearLayout.LayoutParams soloLp = new LinearLayout.LayoutParams(0, dp(36), 1.2f);
-        soloLp.rightMargin = dp(beads ? 6 : 8);
+        soloLp.rightMargin = dp(8);
         actions.addView(btnSolo, soloLp);
 
         Button btnOnline = makePillButton(ctx, "双人建房", Color.rgb(34, 46, 70), TEXT_PRIMARY);

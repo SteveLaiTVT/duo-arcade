@@ -28,7 +28,7 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
 
     public interface HostCallback {
         void onExitGame();
-        void onRequestPhotoPick();
+        void onChooseBeadReference();
         void onOpenBeadStudio(org.json.JSONObject artwork);
         void onToast(String message);
     }
@@ -156,6 +156,5 @@ public abstract class GameView extends SurfaceView implements SurfaceHolder.Call
         canvas.drawText(text, box.centerX(), box.centerY() - (uiTextPaint.descent() + uiTextPaint.ascent()) * .5f, uiTextPaint);
     }
     public void onServerSnapshot(org.json.JSONObject snapshot) {}
-    public void onPhotoSelected(android.graphics.Bitmap bitmap) {}
     public void onDestroy() { stopLoop(); }
 }

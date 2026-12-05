@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 public final class NetworkClient {
     public interface Listener {
@@ -31,13 +32,15 @@ public final class NetworkClient {
         public final String game;
         public final int seat;
         public final String token;
+        public final boolean beadWorkshop;
 
-        public RoomTicket(String serverUrl, String code, String game, int seat, String token) {
+        public RoomTicket(String serverUrl, JSONObject response) throws Exception {
             this.serverUrl = serverUrl;
-            this.code = code;
-            this.game = game;
-            this.seat = seat;
-            this.token = token;
+            this.code = response.getString("code");
+            this.game = response.getString("game");
+            this.seat = response.getInt("seat");
+            this.token = response.getString("token");
+            this.beadWorkshop = response.optBoolean("beadWorkshop", false);
         }
     }
 
@@ -108,8 +111,15 @@ public final class NetworkClient {
                 JSONObject body = new JSONObject();
                 body.put("game", gameId);
                 body.put("password", password == null ? "" : password);
+                boolean workshop = "beads".equals(gameId);
+                if (workshop) body.put("beadWorkshop", true);
                 JSONObject res = postJson(base + "/api/rooms", body, null);
-                RoomTicket t = new RoomTicket(base, res.getString("code"), res.getString("game"), res.getInt("seat"), res.getString("token"));
+                RoomTicket t = new RoomTicket(base, res);
+                if (workshop && !t.beadWorkshop) {
+                    try { postJson(base + "/api/rooms/" + t.code + "/leave", new JSONObject(), t.token); }
+                    catch (Exception ignored) { }
+                    throw new Exception("联机服务器尚未更新到 96 × 96 拼豆工坊");
+                }
                 if (!isCurrentGeneration(g)) return;
                 installTicket(t, g);
                 startStream(t, g);
@@ -137,7 +147,7 @@ public final class NetworkClient {
                 supportedGames.put("beads");
                 body.put("supportedGames", supportedGames);
                 JSONObject res = postJson(base + "/api/rooms/" + cleanCode + "/join", body, null);
-                RoomTicket t = new RoomTicket(base, res.getString("code"), res.getString("game"), res.getInt("seat"), res.getString("token"));
+                RoomTicket t = new RoomTicket(base, res);
                 if (!isCurrentGeneration(g)) return;
                 installTicket(t, g);
                 startStream(t, g);
@@ -374,6 +384,27 @@ public final class NetworkClient {
                 body.put("round", currentRound);
                 postJson(t.serverUrl + "/api/rooms/" + t.code + "/replay", body, t.token);
             } catch (Throwable ignored) {}
+        });
+    }
+
+    public void signBeadWork(int round, String value, Consumer<String> result) {
+        RoomTicket t = currentTicket;
+        long g = generation.get();
+        if (t == null || round != currentRound || !"finished".equals(currentPhase)) {
+            result.accept("本局联机签名已关闭。");
+            return;
+        }
+        io.execute(() -> {
+            String error = null;
+            try {
+                JSONObject body = new JSONObject().put("round", round).put("value", value);
+                postJson(t.serverUrl + "/api/rooms/" + t.code + "/sign", body, t.token);
+            } catch (Exception e) {
+                error = e.getMessage() == null ? "签名同步失败，请重试。" : e.getMessage();
+            }
+            String message = error;
+            main.post(() -> result.accept(isCurrentGeneration(g) && currentRound == round
+                ? message : "本局联机签名已关闭。"));
         });
     }
 

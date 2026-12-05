@@ -2,8 +2,12 @@ package games.duoarcade;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -28,6 +32,9 @@ import java.util.Collections;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 public final class BeadStudioView extends WebView {
     private static final int PICK_IMAGE = 1002;
@@ -41,10 +48,13 @@ public final class BeadStudioView extends WebView {
     private final String password;
     private final String artwork;
     private final Runnable onClose;
+    private final Function<JSONObject, String> onReference;
+    private final BiConsumer<String, Consumer<String>> onSign;
     private final ExecutorService io = Executors.newFixedThreadPool(2);
     private final AtomicReference<ImageRequest> generating = new AtomicReference<>();
     private ValueCallback<Uri[]> photoChooser;
     private SaveRequest pendingSave;
+    private volatile String latestSignatures = "[]";
     private volatile boolean closed;
 
     private static final class ImageRequest {
@@ -69,13 +79,21 @@ public final class BeadStudioView extends WebView {
         }
     }
 
-    public BeadStudioView(Activity activity, String server, String password, JSONObject artwork, Runnable onClose) {
+    public BeadStudioView(Activity activity, String server, String password, JSONObject artwork, Runnable onClose,
+                          Function<JSONObject, String> onReference,
+                          BiConsumer<String, Consumer<String>> onSign) {
         super(activity);
         this.activity = activity;
         this.server = NetworkClient.normalizeUrl(server);
         this.password = password;
         this.artwork = artwork == null ? "null" : artwork.toString();
         this.onClose = onClose;
+        this.onReference = onReference;
+        this.onSign = onSign;
+        if (artwork != null) {
+            JSONArray signatures = artwork.optJSONArray("signatures");
+            if (signatures != null) latestSignatures = signatures.toString();
+        }
 
         WebSettings settings = getSettings();
         settings.setJavaScriptEnabled(true);
@@ -139,16 +157,23 @@ public final class BeadStudioView extends WebView {
                 reply(save.id, null, "无法保存图片，请选其他位置。");
                 return;
             }
-            reply(save.id, true, null);
+            reply(save.id, "file", null);
         });
         return true;
     }
 
     public void goBackInStudio() {
-        evaluateJavascript("(() => { const crop = document.querySelector('.bead-crop-dialog[open]');"
-            + "if (crop) crop.close(); return Boolean(crop); })()", result -> {
-                if (!closed && !"true".equals(result)) onClose.run();
-            });
+        if (!closed) onClose.run();
+    }
+
+    public void updateSignatures(JSONArray signatures) {
+        if (!closed && onSign != null && signatures != null) {
+            String updated = signatures.toString();
+            if (!latestSignatures.equals(updated)) {
+                latestSignatures = updated;
+                evaluateJavascript("window.beadWorkshopSignatures?.(" + updated + ")", null);
+            }
+        }
     }
 
     public void release() {
@@ -233,24 +258,39 @@ public final class BeadStudioView extends WebView {
         }
     }
 
+    private void saveToGallery(int id, byte[] bytes) {
+        Uri uri = null;
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, "DuoBeads_" + System.currentTimeMillis() + ".png");
+            values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+            values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DuoArcade");
+            values.put(MediaStore.Images.Media.IS_PENDING, 1);
+            uri = activity.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new IOException("无法创建相册图片");
+            try (OutputStream output = activity.getContentResolver().openOutputStream(uri)) {
+                if (output == null) throw new IOException("相册图片无法写入");
+                output.write(bytes);
+            }
+            values.clear();
+            values.put(MediaStore.Images.Media.IS_PENDING, 0);
+            if (activity.getContentResolver().update(uri, values, null, null) == 0) throw new IOException("无法发布相册图片");
+            reply(id, "gallery", null);
+        } catch (IOException | RuntimeException e) {
+            if (uri != null) {
+                try { activity.getContentResolver().delete(uri, null, null); } catch (RuntimeException ignored) { }
+            }
+            reply(id, null, "无法保存到手机相册，请检查可用空间后重试。");
+        }
+    }
+
     public final class Bridge {
         @JavascriptInterface public String artwork() { return artwork; }
+        @JavascriptInterface public String signatures() { return latestSignatures; }
         @JavascriptInterface public void close() { activity.runOnUiThread(onClose); }
 
-        @JavascriptInterface public void config(int id) {
-            io.execute(() -> {
-                HttpURLConnection connection = null;
-                try {
-                    connection = connect("/api/config", 5000);
-                    byte[] data = read(connection.getInputStream(), 32768);
-                    JSONObject config = new JSONObject(new String(data, StandardCharsets.UTF_8));
-                    reply(id, config, null);
-                } catch (Exception e) { reply(id, null, "联机服务器暂不可用。"); }
-                finally { if (connection != null) connection.disconnect(); }
-            });
-        }
-
         @JavascriptInterface public void generate(int id, String json) {
+            if (closed || onReference == null) return;
             if (json.length() > 1100000) { reply(id, null, "参考照片太大。"); return; }
             ImageRequest request = new ImageRequest(id);
             ImageRequest previous = generating.getAndSet(request);
@@ -258,24 +298,41 @@ public final class BeadStudioView extends WebView {
             io.execute(() -> BeadStudioView.this.generate(request, json));
         }
 
-        @JavascriptInterface public void cancel(int id) {
-            ImageRequest active = generating.get();
-            if (active != null && active.id == id && generating.compareAndSet(active, null)) active.cancel();
+        @JavascriptInterface public void useReference(int id, String json) {
+            if (onReference == null || json.length() > 32768) { reply(id, null, "无法读取参考图。"); return; }
+            activity.runOnUiThread(() -> {
+                if (closed) return;
+                try {
+                    String error = onReference.apply(new JSONObject(json));
+                    if (error == null) onClose.run();
+                    else reply(id, null, error);
+                } catch (Exception e) { reply(id, null, "无法读取参考图。"); }
+            });
         }
 
-        @JavascriptInterface public void save(int id, String type, String filename, String base64) {
-            if (!("image/png".equals(type) || "image/gif".equals(type)) || !filename.matches("duo-beads[-a-z]*\\.(png|gif)")
-                    || base64.length() > MAX_IMAGE * 2) { reply(id, null, "图片格式或大小无法保存。"); return; }
+        @JavascriptInterface public void sign(int id, String value) {
+            if (onSign == null || value.length() > 16) { reply(id, null, "无法同步签名。"); return; }
+            activity.runOnUiThread(() -> {
+                if (!closed) onSign.accept(value, error -> reply(id, error == null, error));
+            });
+        }
+
+        @JavascriptInterface public void save(int id, String base64) {
+            if (onReference != null || base64.length() > MAX_IMAGE * 2) { reply(id, null, "图片大小无法保存。"); return; }
             byte[] bytes;
             try { bytes = Base64.decode(base64, Base64.DEFAULT); }
             catch (IllegalArgumentException e) { reply(id, null, "图片读取失败。"); return; }
             if (bytes.length == 0 || bytes.length > MAX_IMAGE) { reply(id, null, "图片大小无法保存。"); return; }
             activity.runOnUiThread(() -> {
                 if (closed) return;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    io.execute(() -> saveToGallery(id, bytes));
+                    return;
+                }
                 if (pendingSave != null) { reply(id, null, "请先完成上一张图片的保存。"); return; }
                 pendingSave = new SaveRequest(id, bytes);
                 Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType(type).putExtra(Intent.EXTRA_TITLE, filename);
+                    .setType("image/png").putExtra(Intent.EXTRA_TITLE, "duo-beads.png");
                 try { activity.startActivityForResult(save, SAVE_IMAGE); }
                 catch (ActivityNotFoundException e) {
                     pendingSave = null;
